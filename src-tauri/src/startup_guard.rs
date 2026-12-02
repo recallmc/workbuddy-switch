@@ -279,8 +279,10 @@ mod tests {
     }
 
     #[test]
-    fn non_data_line_yields_no_fields() {
-        assert!(parse_csv_line("信息: 没有运行的任务匹配指定标准。").is_empty());
+    fn non_data_line_is_ignored_by_the_pid_matcher() {
+        // 没有匹配进程时 tasklist 输出本地化提示行；字段数不足 2，调用方直接跳过，
+        // 不会被误当成某个 pid 的进程名。
+        assert!(parse_csv_line("信息: 没有运行的任务匹配指定标准。").len() < 2);
     }
 
     #[test]

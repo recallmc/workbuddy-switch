@@ -906,6 +906,9 @@ mod tests {
         should_keep_tray_alive, should_wake_main_window, tray_icon, tray_icon_variant, MouseButton,
         MouseButtonState, TrayIconVariant,
     };
+    // 仅 Windows 存在的实现，Windows 专属用例要用它。
+    #[cfg(windows)]
+    use super::taskbar_uses_light_theme;
     use serde_json::json;
 
     #[test]
