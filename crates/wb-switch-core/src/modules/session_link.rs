@@ -79,6 +79,10 @@ pub struct ContentSnapshot {
     pub text: String,
     pub full_digest: String,
     pub normalized: NormalizedContent,
+    /// 本副本自己的会话 id。成对比较时要把双方的 id 一起归一化：
+    /// 复制只改写 JSON 字段里的 sessionId，正文里对会话 id 的字面引用会留下，
+    /// 只抹「自己」的 id 会让这类副本永远对不上。
+    pub session_id: String,
 }
 
 /// 正文读取结果。`Unavailable` 表示内容不可验证（空/非法/读取期间变化），
@@ -169,6 +173,46 @@ pub fn normalize_jsonl(text: &str, own_session_id: &str) -> Result<NormalizedCon
     })
 }
 
+/// 把「双方 sessionId」一起抹掉后重新算逐行摘要。
+///
+/// 只在正常口径比较失败时兜底使用：返回 `None` 表示正文结构不适合再比
+/// （缺 id、或中间出现空行），调用方应保持原有判定。
+fn pair_line_digests(
+    source: &ContentSnapshot,
+    target: &ContentSnapshot,
+) -> Option<(Vec<String>, Vec<String>)> {
+    let (left, right) = (source.session_id.trim(), target.session_id.trim());
+    if left.is_empty() || right.is_empty() || left == right {
+        return None;
+    }
+    let masks = [left, right];
+    Some((
+        masked_line_digests(&source.text, &masks)?,
+        masked_line_digests(&target.text, &masks)?,
+    ))
+}
+
+/// 抹掉给定的一段或多段会话 id 后逐行取摘要（空行结构异常时返回 `None`）。
+fn masked_line_digests(text: &str, masks: &[&str]) -> Option<Vec<String>> {
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    while lines.last().is_some_and(|line| line.is_empty() || *line == "\r") {
+        lines.pop();
+    }
+    let mut digests = Vec::with_capacity(lines.len());
+    for raw in lines {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.trim().is_empty() {
+            return None;
+        }
+        let mut masked = line.to_string();
+        for mask in masks {
+            masked = masked.replace(mask, SESSION_ID_MARKER);
+        }
+        digests.push(line_digest_of(&masked));
+    }
+    Some(digests)
+}
+
 /// 读取正文快照并做完整性校验；读取期间文件被改动时判定为不可验证。
 pub fn read_content_snapshot(path: &Path, own_session_id: &str) -> ContentState {
     let before = match std::fs::metadata(path) {
@@ -199,6 +243,7 @@ pub fn read_content_snapshot(path: &Path, own_session_id: &str) -> ContentState 
             text,
             full_digest,
             normalized,
+            session_id: own_session_id.to_string(),
         }),
         Err(reason) => ContentState::Unavailable(reason),
     }
@@ -587,7 +632,26 @@ pub fn decide_sync(
         &target.normalized.line_digests,
     );
 
-    if source.normalized.line_digests == target.normalized.line_digests {
+    // 副本正文里可能字面引用着对方的会话 id（例如历史工具输出里列过 sessions 目录）：
+    // 复制只改写字段，这些字面引用会留下；只抹各自的 id 会让这类副本永远差几条。
+    // 成对比较时把两边 id 一起抹掉再判一次；基线相关的口径保持原样。
+    let pair = pair_line_digests(source, target);
+    let identical = source.normalized.line_digests == target.normalized.line_digests
+        || pair.as_ref().is_some_and(|(left, right)| left == right);
+    let forward = is_strict_ordered_extension(
+        &target.normalized.line_digests,
+        &source.normalized.line_digests,
+    ) || pair
+        .as_ref()
+        .is_some_and(|(left, right)| is_strict_ordered_extension(right, left));
+    let mirror = is_strict_ordered_extension(
+        &source.normalized.line_digests,
+        &target.normalized.line_digests,
+    ) || pair
+        .as_ref()
+        .is_some_and(|(left, right)| is_strict_ordered_extension(left, right));
+
+    if identical {
         return SyncDecision::decide(
             SyncVerdict::Identical,
             counts,
@@ -599,10 +663,7 @@ pub fn decide_sync(
     }
     // 目标内容全部包含在来源里（B 是 A 的严格有序前缀）：追加同步零覆盖，
     // 不依赖基线即可判定（对齐 git fast-forward 的 ancestor 语义）。
-    if is_strict_ordered_extension(
-        &target.normalized.line_digests,
-        &source.normalized.line_digests,
-    ) {
+    if forward {
         let added = source.normalized.record_count - target.normalized.record_count;
         return SyncDecision::decide(
             SyncVerdict::FastForward,
@@ -613,10 +674,7 @@ pub fn decide_sync(
     let Some(record) = baseline.ready() else {
         // 目标已完整包含来源（A ⊊ B 的镜像）：普通同步没有可写内容，
         // 与祖先快进同一原则，不依赖基线即可判定，且不授权任何写入。
-        if is_strict_ordered_extension(
-            &source.normalized.line_digests,
-            &target.normalized.line_digests,
-        ) {
+        if mirror {
             return SyncDecision::decide(SyncVerdict::Ahead, counts, mirror_ahead_reason(counts));
         }
         return SyncDecision::unknown(
@@ -634,11 +692,7 @@ pub fn decide_sync(
     }
     // A 是 B 的严格有序前缀（目标已完整包含来源）：本次没有可写内容 → ahead。
     // B 恰好停在基线 → 是来源侧被删减/回滚，维持 diverge 的显式覆盖入口。
-    if is_strict_ordered_extension(
-        &source.normalized.line_digests,
-        &target.normalized.line_digests,
-    ) && target.normalized.line_digests != record.line_digests
-    {
+    if mirror && target.normalized.line_digests != record.line_digests {
         return SyncDecision::decide(SyncVerdict::Ahead, counts, mirror_ahead_reason(counts));
     }
     SyncDecision::decide(
@@ -2559,6 +2613,7 @@ mod tests {
             text: text.to_string(),
             full_digest: full_digest_of(text.as_bytes()),
             normalized: normalized_from(text),
+            session_id: "sess".to_string(),
         })
     }
 
@@ -2593,6 +2648,28 @@ mod tests {
                 decision.reason
             );
         }
+    }
+
+    fn content_with_id(text: &str, id: &str) -> ContentState {
+        ContentState::Ready(ContentSnapshot {
+            text: text.to_string(),
+            full_digest: full_digest_of(text.as_bytes()),
+            normalized: normalize_jsonl(text, id).expect("测试正文必须可归一化"),
+            session_id: id.to_string(),
+        })
+    }
+
+    /// 副本正文里字面引用着对方的会话 id 时，只抹各自的 id 会永远差几条；
+    /// 成对比较把两边 id 一起抹掉后应判为一致。
+    #[test]
+    fn verdict_identical_when_only_cross_session_id_literals_differ() {
+        let text = r#"{"sessionId":"SESSION_A","text":"listing: SESSION_A and SESSION_B"}"#;
+        let source = content_with_id(text, "SESSION_A");
+        let target = content_with_id(text, "SESSION_B");
+        // 正常口径（只抹自己）确实不相等。
+        let decision = decide_sync(&source, &target, &BaselineState::Missing);
+        assert_eq!(decision.verdict, SyncVerdict::Identical, "{}", decision.reason);
+        assert!(decision.reason.contains("不需要同步"), "{}", decision.reason);
     }
 
     /// 快进样例：共同基线 X、B = X、A = X + 3 条有序记录 → 默认勾选，extraB = 0。

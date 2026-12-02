@@ -2889,6 +2889,7 @@ mod tests {
                 line_digests: Vec::new(),
                 total_digest: String::new(),
             },
+            session_id: String::new(),
         };
         SyncItemPlan {
             group_id: "group-under-test".to_string(),

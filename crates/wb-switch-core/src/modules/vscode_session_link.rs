@@ -108,6 +108,8 @@ pub fn read_session_content(conv_dir: &Path, conversation_id: &str) -> ContentSt
         text: String::from_utf8_lossy(&index_bytes).to_string(),
         full_digest: full_digest_of(&raw),
         normalized,
+        // VS Code 侧归一化用占位符，不依赖会话 id 的字面值。
+        session_id: String::new(),
     })
 }
 

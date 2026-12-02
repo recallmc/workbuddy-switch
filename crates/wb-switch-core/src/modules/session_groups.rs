@@ -2183,6 +2183,7 @@ mod tests {
         ContentState::Ready(ContentSnapshot {
             full_digest: full_digest_of(text.as_bytes()),
             normalized: normalize_jsonl(&text, &format!("session-{member_id}")).unwrap(),
+            session_id: format!("session-{member_id}"),
             text,
         })
     }
@@ -2196,6 +2197,7 @@ mod tests {
         ContentState::Ready(ContentSnapshot {
             full_digest: full_digest_of(text.as_bytes()),
             normalized: normalize_jsonl(&text, "unrelated-session-id").unwrap(),
+            session_id: "unrelated-session-id".to_string(),
             text,
         })
     }
