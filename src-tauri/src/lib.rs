@@ -1,6 +1,7 @@
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 mod commands;
 mod companion;
+mod startup_guard;
 #[cfg(target_os = "macos")]
 mod instance_lock;
 #[cfg(desktop)]
@@ -151,6 +152,27 @@ fn spawn_background_loops(app: tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 启动日志：先记下「有没有被拉起、从哪拉起、为什么退出」，
+    // 之后再出问题不必再靠系统事件日志反推。
+    startup_guard::log(
+        "process_start",
+        &format!(
+            "argv={:?} cwd={:?}",
+            std::env::args().collect::<Vec<String>>(),
+            std::env::current_dir().ok()
+        ),
+    );
+    match startup_guard::prepare() {
+        // 已有健康实例：通知与退出仍由单实例插件负责，这里只留痕。
+        startup_guard::StartupDecision::HealthyInstance => {
+            startup_guard::log("exit_by_single_instance", "已有健康实例在运行");
+        }
+        startup_guard::StartupDecision::TookOverZombie => {
+            startup_guard::log("continue_after_takeover", "已接管僵尸实例，本次启动继续");
+        }
+        startup_guard::StartupDecision::Proceed => {}
+    }
+
     let mut builder = tauri::Builder::default();
 
     // 单实例互斥必须最先注册：`Builder::build()` 按注册顺序 initialize_plugins，
@@ -193,6 +215,10 @@ pub fn run() {
                 // notify 之前拦下正常第二实例，丢掉「再点开 → 既有窗口弹出」。
                 #[cfg(target_os = "macos")]
                 instance_lock::acquire_or_exit(app.handle());
+                // 到这里说明本次确实是那个「活着的实例」：开始写心跳，
+                // 让下次启动能分辨「健康实例」与「僵尸实例」。
+                startup_guard::write_heartbeat();
+                startup_guard::spawn_heartbeat_thread();
                 tray::setup(app)?;
                 // 主窗口由配置创建为不可见；在事件循环呈现前决定本次启动是否静默。
                 // 仅系统自启（精确 `--hidden` 参数）进入静默托盘，普通启动立即显示主窗口。
