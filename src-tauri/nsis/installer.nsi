@@ -68,6 +68,8 @@ Var UpdateMode
 Var NoShortcutMode
 Var WixMode
 Var OldMainBinaryName
+; 覆盖安装前记住的自启动项（手动安装会先跑旧卸载器，卸载器会删掉它）
+Var AutostartBackup
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
 OutFile "${OUTFILE}"
@@ -437,6 +439,10 @@ Function .onInit
     !insertmacro MUI_LANGDLL_DISPLAY
   !endif
   !insertmacro SetContext
+  ; 手动覆盖安装时，安装器会先运行旧版卸载器，而卸载器会删除 HKCU Run 里的
+  ; 自启动项（自动更新走 /UPDATE 才会保留）。先把它记下来，安装完成后再写回：
+  ; 用户本来没开自启时该值为空，不会被凭空打开。
+  ReadRegStr $AutostartBackup HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}"
   ${If} $INSTDIR == "${PLACEHOLDER_INSTALL_DIR}"
     ; Set default install location
     !if "${INSTALLMODE}" == "perMachine"
@@ -621,6 +627,10 @@ Section Install
   WriteRegStr SHCTX "${UNINSTKEY}" "UninstallString" "$\"$INSTDIR\uninstall.exe$\""
   WriteRegDWORD SHCTX "${UNINSTKEY}" "NoModify" "1"
   WriteRegDWORD SHCTX "${UNINSTKEY}" "NoRepair" "1"
+  ; 恢复被旧卸载器删掉的自启动项：按当前安装目录重写，路径变化时也不会指向旧位置。
+  ${If} $AutostartBackup != ""
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" --hidden"
+  ${EndIf}
   ${GetSize} "$INSTDIR" "/M=uninstall.exe /S=0K /G=0" $0 $1 $2
   IntOp $0 $0 + ${ESTIMATEDSIZE}
   IntFmt $0 "0x%08X" $0
