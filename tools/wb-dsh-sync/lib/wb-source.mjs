@@ -12,9 +12,9 @@ export function wbPaths(wbHome = path.join(os.homedir(), '.workbuddy')) {
 
 /**
  * 复制 SQLite 及其 WAL/SHM 到临时目录后再打开，避免读到 WorkBuddy 正在写时的中间态。
- * 返回 { rows, close }；rows 为未删除（deleted_at IS NULL）的会话。
+ * fn 拿到只读连接，返回值原样透出；临时目录用完即删。
  */
-export function readWbSessions(wbHome) {
+function withWbSnapshot(wbHome, fn) {
   const { db } = wbPaths(wbHome);
   if (!fs.existsSync(db)) throw new Error(`找不到 WorkBuddy 数据库: ${db}`);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-snapshot-'));
@@ -26,16 +26,48 @@ export function readWbSessions(wbHome) {
   copy('-wal');
   copy('-shm');
   const snap = new DatabaseSync(path.join(tmp, 'workbuddy.db'), { readOnly: true });
-  const rows = snap
+  try {
+    return fn(snap);
+  } finally {
+    snap.close();
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+}
+
+/** 未删除（deleted_at IS NULL）的会话行。 */
+export function readWbSessions(wbHome) {
+  return withWbSnapshot(wbHome, (snap) => snap
     .prepare(
       `select id, cwd, title, custom_title, status, created_at, updated_at, deleted_at
        from sessions where deleted_at is null`,
     )
     .all()
-    .map((r) => ({ ...r }));
-  snap.close();
-  try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* ignore */ }
-  return rows;
+    .map((r) => ({ ...r })));
+}
+
+/**
+ * WorkBuddy 里每个工作区目录的显示名：会话通过 space_id 归属到 spaces，
+ * 侧栏显示的是 spaces.name（**不是目录 basename**——spaces 目录名常是日期串，
+ * 例如 `spaces/2026_12_05_16-39-35` 的空间名是 `recallmc.com`）。
+ *
+ * 返回 Map<rawCwd, name>：同一 cwd 下有多个空间时取会话数最多者（并列取名字典序最小，结果稳定）。
+ * 没有归属空间的会话（space_id 为空）不出现在结果里，调用方回退到目录名。
+ */
+export function readWbWorkspaceNames(wbHome) {
+  return withWbSnapshot(wbHome, (snap) => {
+    const rows = snap.prepare(
+      `select s.cwd as cwd, sp.name as name, count(*) as n
+         from sessions s join spaces sp on sp.id = s.space_id
+        where s.deleted_at is null and sp.name is not null and trim(sp.name) <> ''
+        group by s.cwd, sp.name`,
+    ).all();
+    const best = new Map();
+    for (const r of rows) {
+      const prev = best.get(r.cwd);
+      if (!prev || r.n > prev.n || (r.n === prev.n && r.name < prev.name)) best.set(r.cwd, { name: r.name, n: r.n });
+    }
+    return new Map([...best].map(([cwd, v]) => [cwd, v.name]));
+  });
 }
 
 /** 扫描 projects/<dir>/<sid>.jsonl 建索引（不猜目录编码；同一 sid 只应出现一份）。 */

@@ -6,6 +6,25 @@
 - 只依赖 Node ≥ 22 内置模块（`node:zlib` 的 zstd、`node:sqlite`、`node:crypto`），无需安装依赖。
 - 若本机装有 DSH，会自动用 **DSH 自己的 `validateSessionLog`**（`ELECTRON_RUN_AS_NODE=1` 加载 `app.asar` 内 `@deepseek-ai/dsh-session-store`）做写前校验与 `verify`。
 
+## 命名与显示（重要）
+
+| 侧 | 规则 |
+|---|---|
+| 工作区标题 | `原工作区名[workbuddy]`。**原工作区名取 WorkBuddy `spaces.name`**（会话经 `space_id` 归属空间），同一 cwd 有多个空间时取会话数最多者，无空间时回退目录名。**不能用目录 basename**——spaces 目录名常是日期串（`spaces/2026_12_05_16-39-35` 的空间名是 `recallmc.com`，`spaces/2026_11_29_12-16-31` 是 `求职`）。后缀用于与 DSH 端自建工作区区分（DSH 已有 `D:\DS_Workspace\软筑` 时，导入的是 `软筑[workbuddy]`）。 |
+| 会话标题 | 写进日志的 `session/title` 事件，**并同步写入投影缓存** `storages/session_projcache/sessions/<id>.json` 的 `title` 行。 |
+
+**为什么必须写投影缓存**：DSH 侧栏（Session list）只从投影缓存读 `title` 投影，**不读会话日志**（`@deepseek-ai/dsh-session-projection-cache` README：「Session list 与 `list_session` 工具只选 `title`」「缓存侧不做冷重折叠」）。只写日志的导入会话在侧栏会显示「未命名」，直到用户点开它、DSH 折叠日志后把检查点写回缓存——这正是「点开才更新为正确名称」的原因。
+
+缓存记录格式（per-record JSON 域，unit version 7，`compatibleVersions [3,4,5,6]`）：
+
+```json
+{"version":7,"record":{"identity":{"formatVersion":4,"createdAt":1796202287933,"cwd":"D:\\WB_WorkSpace\\软筑","isSeeded":false,"inheritedEventCount":0},"rows":{"title":{"ver":1,"seq":41,"val":"RFID软件"}}}}\n
+```
+
+- `identity` 必须与 header 严格一致（`formatVersion` / `createdAt` / `cwd` / `isSeeded`；未种子化会话 `inheritedEventCount` 必须是 0），否则 DSH 视为另一生命周期、不予采用。
+- 只写 `title` 行（`ver` = title 投影的 `stateVersion` = 1，`seq` = 写入时的会话水位）；其余投影缺失时 DSH 打开会话会冷折叠补齐。
+- 已存在且 identity 匹配的记录只替换 `title` 行、保留其它行；identity 不匹配或结构不可用的记录**不覆盖**，挪成 `<id>.json.bak.<YYYYMMDDHHmm>` 后新建。
+
 ## 用法
 
 ```bash
@@ -21,12 +40,15 @@ node tools/wb-dsh-sync/cli.mjs sync --apply
 # 只同步指定会话（id 或前缀，试点/补漏用）
 node tools/wb-dsh-sync/cli.mjs sync --apply --only=49e1782b,2b4257f7
 
-# 离线校验 DSH 存储（不变量 + 官方 validateSessionLog + 附件引用）
+# 离线校验 DSH 存储（不变量 + 官方 validateSessionLog + 附件引用 + 投影缓存标题）
 node tools/wb-dsh-sync/cli.mjs verify
 node tools/wb-dsh-sync/cli.mjs verify --all
 
 # 按备份回滚某次 sync
 node tools/wb-dsh-sync/cli.mjs rollback --run=20261215-154903
+
+# 移除本工具导入的全部会话/工作区/投影缓存（移入备份目录，可恢复），用于重新导入
+node tools/wb-dsh-sync/cli.mjs purge
 
 # 现状概览
 node tools/wb-dsh-sync/cli.mjs inspect
@@ -42,8 +64,9 @@ node tools/wb-dsh-sync/cli.mjs inspect
 |---|---|
 | 会话 id `<uuid>` | `session-<uuid>`（确定性 → 幂等，重复执行不产生新会话） |
 | 会话 `cwd`（canonical = `realpath`） | `workspace.path`（canonical 同串）；空项目目录键 = DSH `projectKey(cwd)` |
+| `spaces.name`（按 cwd 取会话数最多者） | `workspace.title` = `原工作区名[workbuddy]` |
 | `projects/<dir>/<sid>.jsonl` | `sessions/<projectKey>/<sessionId>/session.v4.jsonl.zstd` |
-| `sessions.custom_title > title > ai-title` | `session/title`（官方 `normalizeSessionTitle`，≤80 UTF-8 字节） |
+| `sessions.custom_title > title > ai-title` | `session/title`（官方 `normalizeSessionTitle`，≤80 UTF-8 字节）+ 投影缓存 `title` 行 |
 | `message(user)` | `turn/start → step/start → user/message`（首轮先写空 `system/message`） |
 | `reasoning` / `message(assistant)` | `assistant/message`（`reasoning` / `text` 块） |
 | `function_call` + `function_call_result` | `assistant/message` 的 `tool-call` 块 + `tool/call` + `tool/result`（`sourceEventSeqs` 指向调用） |
@@ -74,12 +97,13 @@ WorkBuddy 切换账号的「会话同步」会把同一对话复制到两个账�
 
 ## 安全保证
 
-1. **DSH 必须退出**：`sync --apply` / `rollback` 先查 `tasklist`，检测到 `DeepSeek Harness.exe` 直接拒绝。
-2. **写前备份**：`<state-dir>/backups/<runId>/` 下保存 `workspace.json`、`links.json`、每个将被追加的会话原文件，以及 `backup-manifest.json`（含创建目录/追加目标/新附件清单，随时可回滚）。
-3. **只新增/追加**：不覆盖已存在的会话目录（`id-exists-unlinked`/`dsh-file-missing` 等冲突一律跳过并报告）。
+1. **DSH 必须退出**：`sync --apply` / `rollback` / `purge` 先查 `tasklist`，检测到 `DeepSeek Harness.exe` 直接拒绝（DSH 运行时会用内存状态覆盖 `workspace.json` 与投影缓存）。
+2. **写前备份**：`<state-dir>/backups/<runId>/` 下保存 `workspace.json`、`links.json`、每个将被追加的会话原文件，以及 `backup-manifest.json`（含创建目录/追加目标/新附件/投影缓存写入清单，随时可回滚）。
+3. **只新增/追加**：不覆盖已存在的会话目录（`id-exists-unlinked`/`dsh-file-missing` 等冲突一律跳过并报告）；投影缓存只替换 identity 匹配的 `title` 行。
 4. **写前校验**：`workspace.json` 四条不变量（`workspaceIds` 一一对应且无重复、path 唯一、`sessionIds` 全局唯一、引用文件存在）；每个会话事件经 DSH 官方 `validateSessionLog` 通过才写。
-5. **原子写**：`workspace.json`/`links.json` 走 tmp + rename；新会话文件 tmp + rename。
+5. **原子写**：`workspace.json`/`links.json`/投影缓存/新会话文件均走 tmp + rename。
 6. **可回滚**：`rollback --run=<id>` 恢复 workspace.json/links.json、恢复追加文件、把新建会话目录移入 `removed/`（不物理删除）。
+7. **可清除**：`purge` 把导入的会话目录、投影缓存移入 `backups/<runId>/removed/`，从 `workspace.json` 摘掉这些会话并删除只剩导入会话的工作区，清空 `links.json`，只清理「本次导致变空」的 project 目录（既有空目录不动）；清单见 `purge-manifest.json`，按 `from` 路径移回即可恢复。
 
 ## 已知边界
 

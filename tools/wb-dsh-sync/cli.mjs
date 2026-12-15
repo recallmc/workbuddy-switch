@@ -12,25 +12,29 @@ import {
   projectKey, sessionDir, sessionLogFile, findSessionFiles,
   readDshLog, encodeDshLog, encodeEventsAppend, attachmentExists, ensureAttachment, sha256,
 } from './lib/dsh-store.mjs';
-import { readWbSessions, buildJsonlIndex, parseSessionBytes } from './lib/wb-source.mjs';
+import { readWbSessions, readWbWorkspaceNames, buildJsonlIndex, parseSessionBytes } from './lib/wb-source.mjs';
 import { convertTurns, withEndSeed, normalizeTitle, pickRawTitle } from './lib/convert.mjs';
 import { makeImageResolver } from './lib/images.mjs';
 import { statePaths, loadLinks, saveLinks, appendRunLog, newRunId } from './lib/links.mjs';
 import { findDshExe, validateSessionLogs } from './lib/validate.mjs';
+import { writeTitleCheckpoint, checkTitleCheckpoint, projcacheFile } from './lib/projcache.mjs';
+import { WB_WORKSPACE_SUFFIX, workspaceTitle } from './lib/naming.mjs';
 
 const ACTIVE_WINDOW_MS = 10 * 60 * 1000;
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 
 const HELP = `wb-dsh-sync ${VERSION} — 把 WorkBuddy 的工作区与会话导入 DSH（DeepSeek Harness）
 
 用法:
-  node tools/wb-dsh-sync/cli.mjs <plan|sync|verify|rollback|inspect> [选项]
+  node tools/wb-dsh-sync/cli.mjs <plan|sync|verify|rollback|purge|inspect> [选项]
 
 命令:
   plan        只读：扫描并输出将要做的事（新增/追加/跳过原因），不改任何文件
   sync        执行同步；不带 --apply 时等同 plan。先备份，逐会话转换 + 官方校验，再写入
-  verify      离线校验 DSH 存储：workspace.json 不变量、会话日志（DSH 官方 validateSessionLog）、附件引用
+  verify      离线校验 DSH 存储：workspace.json 不变量、会话日志（DSH 官方 validateSessionLog）、
+              附件引用、投影缓存标题（侧栏标题来源）
   rollback    按备份回滚某次 sync（--run <runId>）
+  purge       移除本工具导入的全部会话/工作区/投影缓存（移到备份目录，可恢复），用于重新导入
   inspect     概览：WorkBuddy / DSH / 映射表现状
 
 选项:
@@ -44,6 +48,11 @@ const HELP = `wb-dsh-sync ${VERSION} — 把 WorkBuddy 的工作区与会话导�
   --no-title-sync         增量时不同步 WorkBuddy 的标题变化
   --run=<runId>           rollback 目标
   --all                   verify 时校验 DSH 内全部会话（默认只校验映射表登记过的）
+
+命名规则:
+  工作区标题 = WorkBuddy 空间名（spaces.name，按 cwd 取会话数最多者；无空间时用目录名）+ "${WB_WORKSPACE_SUFFIX}"
+  会话标题写进会话日志的 session/title 事件，并同步写入投影缓存
+  （storages/session_projcache/sessions/<id>.json）——DSH 侧栏只从该缓存读标题，不写会显示「未命名」。
 `;
 
 function parseArgs(argv) {
@@ -85,6 +94,19 @@ function canonicalDir(p) {
     const real = fs.realpathSync.native(p);
     return fs.statSync(real).isDirectory() ? real : null;
   } catch { return null; }
+}
+
+/** 移动文件/目录；跨卷（EXDEV）时退化为复制 + 删除源，保证「移到备份目录」在任何盘符组合下都成立。 */
+function movePath(src, dest) {
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  try {
+    fs.renameSync(src, dest);
+    return;
+  } catch (error) {
+    if (error.code !== 'EXDEV') throw error;
+  }
+  fs.cpSync(src, dest, { recursive: true });
+  fs.rmSync(src, { recursive: true, force: true });
 }
 
 /** 扫 sessions/ 下已有的会话目录。返回 Map<sessionId, {projectKey, dir, file}>。 */
@@ -135,6 +157,14 @@ function buildPlan(env) {
   }
   const dsh = scanDshSessions(env.dshHome);
 
+  // WorkBuddy 工作区显示名来自 spaces.name（不是目录 basename），按 canonical cwd 映射
+  const wsNameByCwd = new Map();
+  for (const [rawCwd, name] of readWbWorkspaceNames(env.wbHome)) {
+    const canon = canonicalDir(rawCwd);
+    if (canon) wsNameByCwd.set(canon, name);
+  }
+  const wsNameOf = (cwd) => wsNameByCwd.get(cwd) || path.win32.basename(cwd) || cwd;
+
   const actions = [];
   const candidates = []; // 通过基础过滤的会话（带轻量解析结果）
   const skip = (action, reason, extra) => { action.op = 'skip'; action.reason = reason; Object.assign(action, extra || {}); };
@@ -156,6 +186,8 @@ function buildPlan(env) {
     if (!cwd) { skip(action, 'cwd-missing', { rawCwd: row.cwd || '' }); continue; }
     action.cwd = cwd;
     action.projectKey = projectKey(cwd);
+    action.wsName = wsNameOf(cwd);
+    action.wsTitle = workspaceTitle(action.wsName);
 
     const buf = fs.readFileSync(info.path);
     const parsed = parseSessionBytes(buf);
@@ -259,7 +291,10 @@ function buildPlan(env) {
     if (a.op === 'skip') continue;
     if (!a.cwd) continue;
     if (!workspacePlan.has(a.cwd)) {
-      workspacePlan.set(a.cwd, { cwd: a.cwd, projectKey: a.projectKey, existingId: wsByPath.get(a.cwd) || null, sessions: [] });
+      workspacePlan.set(a.cwd, {
+        cwd: a.cwd, projectKey: a.projectKey, existingId: wsByPath.get(a.cwd) || null,
+        wsName: a.wsName, title: a.wsTitle, sessions: [],
+      });
     }
     workspacePlan.get(a.cwd).sessions.push(a.dshId);
   }
@@ -338,7 +373,7 @@ function printPlan(plan) {
   console.log(`WorkBuddy 会话 ${totals.wbLive} 条；将新增 ${totals.create}，追加 ${totals.append}，跳过 ${totals.skip}（其中跨账号同对话副本 ${totals.aliasLinked} 条只登记别名）；新增工作区 ${totals.newWorkspaces}，复用 ${totals.reusedWorkspaces}`);
   console.log(`跳过原因: ${Object.entries(totals.skipReasons).map(([k, v]) => `${k}=${v}`).join(', ') || '无'}`);
   for (const w of plan.workspacePlan) {
-    console.log(`\n[工作区] ${w.cwd}  (${w.existingId ? `复用 ${w.existingId.slice(0, 8)}…` : '新建'})`);
+    console.log(`\n[工作区] ${w.title}  ← ${w.cwd}  (${w.existingId ? `复用 ${w.existingId.slice(0, 8)}…` : '新建'})`);
     for (const sid of w.sessions) {
       const a = actions.find((x) => x.dshId === sid);
       const label = a.op === 'create' ? `新增 ${a.turnsToSync} 轮` : `追加 ${a.turnsToSync} 轮${a.titleChanged ? ' + 改标题' : ''}`;
@@ -377,7 +412,7 @@ function applySync(env, plan, args) {
     wbHome: env.wbHome, dshHome: env.dshHome,
     workspaceBackup: path.join(backupRoot, 'workspace.json'),
     linksBackup: path.join(backupRoot, 'links.json'),
-    createdDirs: [], appended: [], createdAttachments: [], sessions: [],
+    createdDirs: [], appended: [], createdAttachments: [], sessions: [], projcache: [],
   };
   fs.copyFileSync(env.dshPaths.workspaceJson, backupManifest.workspaceBackup);
   if (fs.existsSync(linksFile)) fs.copyFileSync(linksFile, backupManifest.linksBackup);
@@ -441,6 +476,15 @@ function applySync(env, plan, args) {
 
       // 更新 links（内存中；最后统一落盘）
       const lastEvent = mat.newEvents[mat.newEvents.length - 1];
+
+      // 投影缓存：DSH 侧栏只从缓存读 title，不读日志；不写这里导入的会话会显示「未命名」，
+      // 直到用户点开它、DSH 折叠日志后把检查点写回缓存为止。
+      if (action.title) {
+        const pc = writeTitleCheckpoint(env.dshHome, { header: mat.header, lastSeq: lastEvent.seq, title: action.title });
+        backupManifest.projcache.push({ dshId: action.dshId, action: pc.action, file: pc.file, backup: pc.backup || null });
+      } else {
+        warnings.push(`会话 ${action.dshId} 没有可用标题，未写投影缓存（DSH 侧栏会显示未命名）`);
+      }
       const totalEvents = mat.fullEvents.length;
       const prevEntry = links.sessions[action.wbId];
       links.sessions[action.wbId] = {
@@ -479,7 +523,9 @@ function applySync(env, plan, args) {
       wsId = crypto.randomUUID();
       state.global.workspaceIds.push(wsId);
       state.tables.workspaces[wsId] = {
-        path: action.cwd, title: path.win32.basename(action.cwd) || action.cwd, sessionIds: [], createdAt: now, updatedAt: now,
+        path: action.cwd,
+        title: action.wsTitle || workspaceTitle(path.win32.basename(action.cwd) || action.cwd),
+        sessionIds: [], createdAt: now, updatedAt: now,
       };
       wsByPath.set(action.cwd, wsId);
       wsChanged = true;
@@ -537,6 +583,7 @@ function verify(env, args) {
 
   const registered = new Set();
   for (const ws of Object.values(state.tables.workspaces)) for (const sid of ws.sessionIds) registered.add(sid);
+  const importedIds = new Set(Object.values(links.sessions).map((s) => s.dshSessionId));
 
   const targets = new Set(args.all ? [...scan.map.keys()].filter((k) => scan.map.get(k).file) : Object.values(links.sessions).map((s) => s.dshSessionId));
   for (const sid of targets) {
@@ -548,6 +595,16 @@ function verify(env, args) {
     const pkExpected = projectKey(log.header.cwd || '');
     if (pkExpected !== ex.projectKey) errors.push(`会话 ${sid} cwd 与所在项目目录不一致: ${ex.projectKey} != ${pkExpected}`);
     jobs.push({ id: sid, header: log.header, events: log.events });
+
+    // 投影缓存：DSH 侧栏只读这里的 title，缺失或不匹配就会显示「未命名」
+    let cachedTitle = null;
+    if (importedIds.has(sid)) {
+      const titleEv = log.events.findLast((e) => e.type === 'session/title');
+      const expected = titleEv?.data?.title ?? null;
+      const pc = checkTitleCheckpoint(env.dshHome, log.header, expected);
+      if (pc.ok) cachedTitle = pc.title;
+      else errors.push(`会话 ${sid} 投影缓存标题不可用（DSH 侧栏会显示未命名）: ${pc.reason}${pc.actual ? `（缓存值 ${pc.actual}）` : ''}`);
+    }
 
     // 附件引用
     let images = 0;
@@ -564,7 +621,7 @@ function verify(env, args) {
     }
     checked.push({
       sid, cwd: log.header.cwd, events: log.events.length, images,
-      registered: registered.has(sid), frames: log.frameCount,
+      registered: registered.has(sid), frames: log.frameCount, title: cachedTitle,
     });
   }
 
@@ -590,7 +647,7 @@ function verify(env, args) {
 function printVerify(report) {
   console.log(`校验 ${report.checked.length} 个会话；错误 ${report.errors.length}，警告 ${report.warnings.length}`);
   if (report.checked.length) {
-    table(report.checked.slice(0, 15).map((c) => [c.sid.slice(0, 16), c.events, c.images, c.frames, c.registered ? 'Y' : 'N', c.cwd]), ['session', 'events', 'imgs', 'frames', 'reg', 'cwd']);
+    table(report.checked.slice(0, 15).map((c) => [c.sid.slice(0, 16), c.events, c.images, c.frames, c.registered ? 'Y' : 'N', c.title || '', c.cwd]), ['session', 'events', 'imgs', 'frames', 'reg', 'title', 'cwd']);
     if (report.checked.length > 15) console.log(`… 其余 ${report.checked.length - 15} 个省略`);
   }
   for (const w of report.warnings.slice(0, 10)) console.log(`! ${w}`);
@@ -615,14 +672,105 @@ function rollback(env, runId) {
   for (const dir of manifest.createdDirs) {
     if (!fs.existsSync(dir)) continue;
     const dest = path.join(removedDir, path.basename(path.dirname(dir)), path.basename(dir));
-    fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.renameSync(dir, dest);
+    movePath(dir, dest);
   }
   fs.copyFileSync(manifest.workspaceBackup, env.dshPaths.workspaceJson);
   if (fs.existsSync(manifest.linksBackup)) fs.copyFileSync(manifest.linksBackup, statePaths(env.stateDir).linksFile);
   else if (fs.existsSync(statePaths(env.stateDir).linksFile)) fs.rmSync(statePaths(env.stateDir).linksFile);
   appendRunLog(env.stateDir, { runId, event: 'rollback' });
   return { runId, restoredAppends: manifest.appended.length, removedCreated: manifest.createdDirs.length, workspaceRestored: true };
+}
+
+// ---------------------------------------------------------------------------
+// purge：移除本工具导入的全部会话 / 工作区 / 投影缓存（全部移入备份目录，可恢复）
+// ---------------------------------------------------------------------------
+function purge(env) {
+  if (isDshRunning()) throw new Error('DSH 正在运行，先完全退出（含托盘/后台）再 purge');
+  const { backupsDir, linksFile } = statePaths(env.stateDir);
+  const runId = newRunId();
+  const root = path.join(backupsDir, runId);
+  const removedRoot = path.join(root, 'removed');
+  fs.mkdirSync(removedRoot, { recursive: true });
+
+  const state = loadWorkspaceState(env.dshHome);
+  const links = loadLinks(env.stateDir);
+  const scan = scanDshSessions(env.dshHome);
+  const now = new Date().toISOString();
+
+  fs.copyFileSync(env.dshPaths.workspaceJson, path.join(root, 'workspace.json'));
+  if (fs.existsSync(linksFile)) fs.copyFileSync(linksFile, path.join(root, 'links.json'));
+
+  const imported = Object.entries(links.sessions).filter(([, e]) => !e.aliasOf);
+  const sessionIds = new Set(imported.map(([, e]) => e.dshSessionId));
+  const workspaceIds = new Set(imported.map(([, e]) => e.workspaceId).filter(Boolean));
+
+  // 移除前各 project 目录的会话数：只清理「本次 purge 导致变空」的目录，既有空目录不动
+  const beforeCount = new Map();
+  for (const [, ex] of scan.map) beforeCount.set(ex.projectKey, (beforeCount.get(ex.projectKey) || 0) + 1);
+
+  const manifest = {
+    runId, createdAt: now, dshHome: env.dshHome, stateDir: env.stateDir,
+    workspaceBackup: path.join(root, 'workspace.json'),
+    linksBackup: fs.existsSync(linksFile) ? path.join(root, 'links.json') : null,
+    sessions: [], projcache: [], workspacesRemoved: [], workspacesTouched: [], emptyProjectDirsRemoved: [],
+  };
+
+  // 1) 会话目录 + 投影缓存 → 移入 removed/（不物理删除）
+  for (const [wbId, entry] of imported) {
+    const ex = scan.map.get(entry.dshSessionId);
+    if (ex?.dir && fs.existsSync(ex.dir)) {
+      const dest = path.join(removedRoot, 'sessions', ex.projectKey, path.basename(ex.dir));
+      movePath(ex.dir, dest);
+      manifest.sessions.push({ wbId, dshId: entry.dshSessionId, from: ex.dir, to: dest });
+    }
+    const pc = projcacheFile(env.dshHome, entry.dshSessionId);
+    if (fs.existsSync(pc)) {
+      const dest = path.join(removedRoot, 'projcache', path.basename(pc));
+      movePath(pc, dest);
+      manifest.projcache.push({ dshId: entry.dshSessionId, from: pc, to: dest });
+    }
+  }
+
+  // 2) workspace.json：摘掉导入会话；只剩导入会话的工作区整条删除
+  for (const [wsId, ws] of Object.entries(state.tables.workspaces)) {
+    const before = ws.sessionIds.length;
+    ws.sessionIds = ws.sessionIds.filter((sid) => !sessionIds.has(sid));
+    if (ws.sessionIds.length !== before) { ws.updatedAt = now; manifest.workspacesTouched.push(wsId); }
+    if (ws.sessionIds.length === 0 && workspaceIds.has(wsId)) {
+      delete state.tables.workspaces[wsId];
+      state.global.workspaceIds = state.global.workspaceIds.filter((id) => id !== wsId);
+      manifest.workspacesRemoved.push({ wsId, path: ws.path, title: ws.title });
+    }
+  }
+  state.global.archivedSessionIds = (state.global.archivedSessionIds || []).filter((sid) => !sessionIds.has(sid));
+  state.global.pinnedSessionIds = (state.global.pinnedSessionIds || []).filter((sid) => !sessionIds.has(sid));
+  if (state.global.defaultWorkspaceId && !state.tables.workspaces[state.global.defaultWorkspaceId]) {
+    state.global.defaultWorkspaceId = state.global.workspaceIds[0] || null;
+  }
+
+  const inv = validateWorkspaceState(state, env.dshHome);
+  if (inv.errors.length > 0) throw new Error(`purge 后 workspace.json 不变量校验失败，已中止写入：\n  - ${inv.errors.join('\n  - ')}`);
+  writeJsonAtomic(env.dshPaths.workspaceJson, state);
+
+  // 3) links 清空（保留文件，重新导入从零开始）
+  links.sessions = {};
+  links.updatedAt = now;
+  saveLinks(env.stateDir, links);
+
+  // 4) 清理本次 purge 导致变空的 project 目录
+  for (const [pk, count] of beforeCount) {
+    if (count === 0) continue;
+    const dir = path.join(env.dshPaths.sessionsDir, pk);
+    let entries = [];
+    try { entries = fs.readdirSync(dir); } catch { continue; }
+    if (entries.length === 0) {
+      try { fs.rmdirSync(dir); manifest.emptyProjectDirsRemoved.push(pk); } catch { /* 非空则保留 */ }
+    }
+  }
+
+  fs.writeFileSync(path.join(root, 'purge-manifest.json'), JSON.stringify(manifest, null, 2));
+  appendRunLog(env.stateDir, { runId, event: 'purge', sessions: manifest.sessions.length, workspaces: manifest.workspacesRemoved.length });
+  return { runId, backupRoot: root, ...manifest };
 }
 
 // ---------------------------------------------------------------------------
@@ -701,13 +849,24 @@ async function main() {
     return;
   }
 
+  if (cmd === 'purge') {
+    const result = purge(env);
+    if (args.json) console.log(JSON.stringify(result, null, 2));
+    else {
+      console.log(`purge 完成 (run ${result.runId})：移除会话 ${result.sessions.length} 个、投影缓存 ${result.projcache.length} 个、工作区 ${result.workspacesRemoved.length} 个、空 project 目录 ${result.emptyProjectDirsRemoved.length} 个`);
+      console.log(`备份与清单: ${result.backupRoot}`);
+      console.log('恢复方式：把 removed/ 下的 sessions、projcache 移回 purge-manifest.json 记录的 from 路径，并还原同目录的 workspace.json / links.json');
+    }
+    return;
+  }
+
   if (cmd === 'inspect') {
     const info = inspect(env);
     if (args.json) console.log(JSON.stringify(info, null, 2));
     else {
       console.log(`WorkBuddy: ${info.wb.home} | live ${info.wb.liveSessions} | 非空 jsonl ${info.wb.jsonlFiles}`);
       console.log(`DSH: ${info.dsh.home} | 工作区 ${info.dsh.workspaces.length} | 登记会话 ${info.dsh.registeredSessions} | 盘上 ${info.dsh.diskSessions} | 孤儿 ${info.dsh.orphans.length} | 空 project 目录 ${info.dsh.emptyProjectDirs.length}`);
-      for (const w of info.dsh.workspaces) console.log(`   • ${w.sessions}  ${w.path}`);
+      for (const w of info.dsh.workspaces) console.log(`   • ${String(w.sessions).padStart(2)}  ${w.title}  ← ${w.path}`);
       console.log(`links: ${info.links.stateDir} | ${info.links.count} 条 | ${info.links.updatedAt || '无'}`);
     }
     return;
