@@ -16,7 +16,11 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "build:app": "TAURI_SIGNING_PRIVATE_KEY=\"$(cat \"$HOME/.wb-switch/wb-switch-updater.key\")\" TAURI_SIGNING_PRIVATE_KEY_PASSWORD=wb-switch-dev npm run tauri build -- --debug --bundles app; sh scripts/fix-app.sh",
-    "build:app:release": "TAURI_SIGNING_PRIVATE_KEY=\"$(cat \"$HOME/.wb-switch/wb-switch-updater.key\")\" TAURI_SIGNING_PRIVATE_KEY_PASSWORD=wb-switch-dev npm run tauri build -- --bundles app; sh scripts/fix-app.sh"
+    "build:app:release": "TAURI_SIGNING_PRIVATE_KEY=\"$(cat \"$HOME/.wb-switch/wb-switch-updater.key\")\" TAURI_SIGNING_PRIVATE_KEY_PASSWORD=wb-switch-dev npm run tauri build -- --bundles app; sh scripts/fix-app.sh",
+    "test:dsh": "node tools/wb-dsh-sync/test/run.mjs",
+    "dsh:plan": "node tools/wb-dsh-sync/cli.mjs plan",
+    "dsh:sync": "node tools/wb-dsh-sync/cli.mjs sync",
+    "dsh:verify": "node tools/wb-dsh-sync/cli.mjs verify"
   },
   "dependencies": {
     "@fontsource-variable/bricolage-grotesque": "^5.3.0",
