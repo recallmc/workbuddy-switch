@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 
 import {
   dshPaths, loadWorkspaceState, validateWorkspaceState, readJson, writeJsonAtomic,
@@ -20,6 +21,12 @@ import { findDshExe, validateSessionLogs } from './lib/validate.mjs';
 import { writeTitleCheckpoint, checkTitleCheckpoint, projcacheFile } from './lib/projcache.mjs';
 import { wbTurnFingerprints, dshTurnFingerprints, groupDuplicates, pickCanonical } from './lib/fingerprint.mjs';
 import { WB_WORKSPACE_SUFFIX, workspaceTitle } from './lib/naming.mjs';
+import {
+  buildLinkStatus, analyzeDshDelta, isWorkBuddyRunning,
+  wbUserTurnKeys, dshUserTurnKeys, commonPrefixCount,
+} from './lib/assoc.mjs';
+import { extractDshTurns, buildWbRecordsFromTurns, makeWbReverseImageResolver } from './lib/reverse.mjs';
+import { reverseSyncEntry } from './lib/link-reverse.mjs';
 
 const ACTIVE_WINDOW_MS = 10 * 60 * 1000;
 const VERSION = '0.2.0';
@@ -27,7 +34,7 @@ const VERSION = '0.2.0';
 const HELP = `wb-dsh-sync ${VERSION} — 把 WorkBuddy 的工作区与会话导入 DSH（DeepSeek Harness）
 
 用法:
-  node tools/wb-dsh-sync/cli.mjs <plan|sync|verify|rollback|purge|dedupe|inspect> [选项]
+  node tools/wb-dsh-sync/cli.mjs <plan|sync|verify|rollback|purge|dedupe|link-status|link|link-sync|inspect> [选项]
 
 命令:
   plan        只读：扫描并输出将要做的事（新增/追加/跳过原因），不改任何文件
@@ -37,6 +44,10 @@ const HELP = `wb-dsh-sync ${VERSION} — 把 WorkBuddy 的工作区与会话导�
   rollback    按备份回滚某次 sync（--run <runId>）
   purge       移除本工具导入的全部会话/工作区/投影缓存（移到备份目录，可恢复），用于重新导入
   dedupe      清理 DSH 侧「同一对话的多条记录」：按轮次指纹分组，保留最完整的一条，其余移入备份目录
+  link-status 只读：DSH ↔ WorkBuddy 会话关联的一致性状态（一致 / 单侧有新内容 / 分歧 / 缺失）
+  link        建立或修复关联基线（--apply 写入；为 DSH 会话 session-<wbId> 补齐 links 基线）
+  link-sync   一键同步关联会话：WorkBuddy 有新内容→同步到 DSH；DSH 有新内容→反向同步回 WorkBuddy
+              （不带 --apply 只返回将要做的事；双方都有改动/基线被重写判分歧，不自动覆盖）
   inspect     概览：WorkBuddy / DSH / 映射表现状
 
 选项:
@@ -50,6 +61,7 @@ const HELP = `wb-dsh-sync ${VERSION} — 把 WorkBuddy 的工作区与会话导�
   --no-title-sync         增量时不同步 WorkBuddy 的标题变化
   --run=<runId>           rollback 目标
   --all                   verify 时校验 DSH 内全部会话（默认只校验映射表登记过的）
+  --direction=<auto|to-dsh|to-wb>  link-sync 同步方向（默认 auto：按各会话状态自动判断）
 
 命名规则:
   工作区标题 = WorkBuddy 空间名（spaces.name，按 cwd 取会话数最多者；无空间时用目录名）+ "${WB_WORKSPACE_SUFFIX}"
@@ -180,9 +192,9 @@ function buildPlan(env) {
 
     const info = idx.get(wbId);
     if (!info || info.size === 0) { skip(action, 'empty-source'); continue; }
-    if (row.status === 'working') { skip(action, 'active-working'); continue; }
+    if (row.status === 'working' && !env.allowActive) { skip(action, 'active-working'); continue; }
     const lastTouch = Math.max(info.mtimeMs || 0, Number(row.updated_at) || 0);
-    if (now - lastTouch < env.activeWindowMs) { skip(action, 'active-recent'); continue; }
+    if (!env.allowActive && now - lastTouch < env.activeWindowMs) { skip(action, 'active-recent'); continue; }
 
     const cwd = canonicalDir(row.cwd);
     if (!cwd) { skip(action, 'cwd-missing', { rawCwd: row.cwd || '' }); continue; }
@@ -283,7 +295,11 @@ function buildPlan(env) {
     let log;
     try { log = readDshLog(fs.readFileSync(ex.file)); } catch (error) { skip(action, 'dsh-unreadable', { error: error.message }); continue; }
     const lastEv = log.events[log.events.length - 1];
-    if (!lastEv || lastEv.seq !== prev.lastSeq || lastEv.type !== 'session/end-seed') { skip(action, 'dsh-modified'); continue; }
+    if (!lastEv || lastEv.seq < prev.lastSeq) { skip(action, 'dsh-modified'); continue; }
+    // DSH 侧有对话层面的新增（用户在 DSH 继续聊过）时，正向导入不能覆盖/忽略 —— 交给关联双向同步。
+    // 仅有元事件（session/title、session/end-seed 等）超出基线时仍可按最新事件序号续接追加。
+    const dshDelta = analyzeDshDelta(log.events, prev.lastSeq);
+    if (dshDelta.hasConversationChange) { skip(action, 'dsh-modified'); continue; }
     if (log.header.id !== action.dshId || log.header.cwd !== action.cwd) { skip(action, 'dsh-header-mismatch'); continue; }
 
     const buf = fs.readFileSync(info.path);
@@ -303,8 +319,8 @@ function buildPlan(env) {
     action.wbOffsetAfter = prev.wbOffset + dparsed.completeEnd;
     action.wbDigestAfter = sha256(buf.subarray(0, action.wbOffsetAfter));
     action.prevTurns = prev.turns;
-    action.prevLastSeq = prev.lastSeq;
-    action.prevLastTime = prev.lastTime;
+    action.prevLastSeq = lastEv.seq;
+    action.prevLastTime = Math.max(Number(prev.lastTime) || 0, Number(lastEv.time) || 0);
   }
 
   // 工作区聚合（新增哪些、复用哪些）
@@ -1004,6 +1020,295 @@ function dedupe(env, args) {
 }
 
 // ---------------------------------------------------------------------------
+// DSH ↔ WorkBuddy 会话关联：状态 / 建立关联 / 双向同步
+// ---------------------------------------------------------------------------
+//
+// 关联记录即 links.json 的正式条目（wbId ↔ dshSessionId + 同步游标）。
+// 状态判定复用「关联会话」的基线/前缀/分歧语义：只有一侧有新增时才允许自动同步，
+// 双方都有新增或基线被重写一律判分歧、不自动覆盖。
+
+function parseOnlyList(raw) {
+  if (!raw) return null;
+  const list = String(raw).split(',').map((s) => s.trim()).filter(Boolean);
+  return list.length ? list : null;
+}
+
+function linkStatus(env, args) {
+  const only = parseOnlyList(args.only);
+  const links = loadLinks(env.stateDir);
+  return buildLinkStatus(env, { links, only });
+}
+
+function printLinkStatus(result) {
+  const t = result.totals;
+  console.log(`会话关联 ${t.linked} 个：一致 ${t.latest}，WorkBuddy 有新内容 ${t.wbAhead}，DSH 有新内容 ${t.dshAhead}，分歧 ${t.diverge}，缺失 ${t.missing}，未知 ${t.unknown}`);
+  for (const item of result.links.slice(0, 30)) {
+    console.log(`  ${item.status.padEnd(16)} ${item.wbId.slice(0, 8)} ↔ ${item.dshId.slice(0, 16)}  「${item.title || '(无标题)'}」  ${item.statusText}`);
+  }
+  if (result.links.length > 30) console.log(`  … 其余 ${result.links.length - 30} 个省略`);
+}
+
+/** 建立 / 修复关联：为「DSH 会话 id = session-<wbId>」且用户提问前缀一致的配对补齐基线。 */
+function establishLinks(env, args) {
+  const links = loadLinks(env.stateDir);
+  const now = new Date().toISOString();
+  const runId = newRunId();
+  const wbRows = readWbSessions(env.wbHome);
+  const rowById = new Map(wbRows.map((r) => [r.id, r]));
+  const index = buildJsonlIndex(env.wbHome);
+  const root = dshPaths(env.dshHome).sessionsDir;
+  let state = null;
+  try { state = loadWorkspaceState(env.dshHome); } catch { state = null; }
+  const wsIdByPath = new Map();
+  if (state) for (const [id, ws] of Object.entries(state.tables.workspaces)) wsIdByPath.set(ws.path, id);
+
+  const established = [];
+  const repaired = [];
+  const skipped = [];
+
+  if (fs.existsSync(root)) {
+    for (const pk of fs.readdirSync(root)) {
+      const pd = path.join(root, pk);
+      let st;
+      try { st = fs.statSync(pd); } catch { continue; }
+      if (!st.isDirectory()) continue;
+      for (const sid of fs.readdirSync(pd)) {
+        if (!sid.startsWith('session-')) continue;
+        const wbId = sid.slice('session-'.length);
+        const row = rowById.get(wbId);
+        if (!row) continue;
+        const file = path.join(pd, sid, 'session.v4.jsonl.zstd');
+        if (!fs.existsSync(file)) continue;
+        const existing = links.sessions[wbId];
+        if (existing?.aliasOf) continue; // 跨账号副本只登记别名，不单独关联
+        if (existing && existing.dshSessionId && existing.dshSessionId !== sid) {
+          skipped.push({ wbId, dshId: sid, reason: '该 WorkBuddy 会话已关联到其它 DSH 会话' });
+          continue;
+        }
+        const hasBaseline = existing && !existing.aliasOf && existing.dshSessionId === sid
+          && Number.isFinite(existing.wbOffset) && typeof existing.wbDigest === 'string'
+          && Number.isFinite(existing.lastSeq) && Number.isFinite(existing.turns);
+        if (hasBaseline) continue;
+        const dupDsh = Object.entries(links.sessions).some(([otherWb, e]) => otherWb !== wbId && e && !e.aliasOf && e.dshSessionId === sid);
+        if (dupDsh) {
+          skipped.push({ wbId, dshId: sid, reason: '该 DSH 会话已关联到其它 WorkBuddy 会话' });
+          continue;
+        }
+        const info = index.get(wbId);
+        if (!info || !fs.existsSync(info.path)) { skipped.push({ wbId, dshId: sid, reason: 'WorkBuddy 会话文件不存在' }); continue; }
+        let log;
+        try { log = readDshLog(fs.readFileSync(file)); } catch (error) {
+          skipped.push({ wbId, dshId: sid, reason: `DSH 日志无法读取：${error.message}` });
+          continue;
+        }
+        if (log.header?.id !== sid) { skipped.push({ wbId, dshId: sid, reason: 'DSH 会话 header.id 不一致' }); continue; }
+        let wbBuf;
+        let wbParsed;
+        try { wbBuf = fs.readFileSync(info.path); wbParsed = parseSessionBytes(wbBuf); } catch (error) {
+          skipped.push({ wbId, dshId: sid, reason: `读取 WorkBuddy 会话失败：${error.message}` });
+          continue;
+        }
+        if (!wbParsed.turns.length) { skipped.push({ wbId, dshId: sid, reason: 'WorkBuddy 会话没有正文' }); continue; }
+        const dshTurns = extractDshTurns(log.events, -1);
+        if (!dshTurns.length) { skipped.push({ wbId, dshId: sid, reason: 'DSH 会话没有用户提问' }); continue; }
+        const k = commonPrefixCount(wbUserTurnKeys(wbParsed.turns), dshUserTurnKeys(dshTurns));
+        if (k === 0) { skipped.push({ wbId, dshId: sid, reason: '两边没有相同的用户提问，无法确认是同一会话' }); continue; }
+        const offset = wbParsed.turns[k - 1].endOffset;
+        const dshSeq = dshTurns[k - 1].endSeq;
+        const cwd = canonicalDir(row.cwd) || row.cwd;
+        const title = normalizeTitle(pickRawTitle(row, wbParsed.aiTitle)) || existing?.title || '';
+        const entry = {
+          dshSessionId: sid,
+          cwd,
+          projectKey: pk,
+          title,
+          turns: k,
+          lastSeq: dshSeq,
+          lastTime: dshTurns[k - 1].lastTime || 0,
+          events: log.events.length,
+          wbOffset: offset,
+          wbDigest: sha256(wbBuf.subarray(0, offset)),
+          wbUpdatedAt: null,
+          importedAt: existing?.importedAt || now,
+          syncedAt: now,
+        };
+        const wsId = wsIdByPath.get(cwd) || existing?.workspaceId;
+        if (wsId) entry.workspaceId = wsId;
+        links.sessions[wbId] = entry;
+        (existing ? repaired : established).push({ wbId, dshId: sid, title, commonTurns: k, wbTurns: wbParsed.turns.length, dshTurns: dshTurns.length });
+      }
+    }
+  }
+
+  const summary = {
+    runId,
+    applied: !!args.apply,
+    established,
+    repaired,
+    skipped,
+    totals: {
+      established: established.length,
+      repaired: repaired.length,
+      skipped: skipped.length,
+      linked: Object.values(links.sessions).filter((e) => e && !e.aliasOf).length,
+    },
+  };
+  if (!args.apply || (established.length === 0 && repaired.length === 0)) return summary;
+
+  const { backupsDir, linksFile } = statePaths(env.stateDir);
+  const backupRoot = path.join(backupsDir, runId);
+  fs.mkdirSync(backupRoot, { recursive: true });
+  if (fs.existsSync(linksFile)) fs.copyFileSync(linksFile, path.join(backupRoot, 'links.json'));
+  links.updatedAt = now;
+  saveLinks(env.stateDir, links);
+  fs.writeFileSync(path.join(backupRoot, 'link-manifest.json'), JSON.stringify({ ...summary, createdAt: now }, null, 2));
+  appendRunLog(env.stateDir, { runId, event: 'link_establish', established: established.length, repaired: repaired.length });
+  return { ...summary, backupRoot };
+}
+
+function forwardSyncLinked(env, items) {
+  if (!items.length) return { results: [], skipped: [], runId: null, backupRoot: null, warnings: [] };
+  const scoped = { ...env, only: items.map((item) => item.wbId) };
+  const plan = buildPlan(scoped);
+  const results = [];
+  const skipped = [];
+  for (const action of plan.actions) {
+    if (action.op === 'skip' && action.reason && !['filtered', 'up-to-date'].includes(action.reason)) {
+      skipped.push({
+        wbId: action.wbId,
+        dshId: action.dshId,
+        title: action.title || '',
+        action: 'to-dsh',
+        ok: false,
+        skipped: true,
+        reason: action.reason,
+        error: `无法同步：${action.reason}`,
+      });
+    }
+  }
+  const summary = applySync(scoped, plan, {});
+  for (const action of summary.succeeded) {
+    results.push({ wbId: action.wbId, dshId: action.dshId, title: action.title || '', action: 'to-dsh', ok: true, turns: action.turnsToSync });
+  }
+  for (const failure of summary.failed) {
+    const meta = items.find((item) => item.wbId === failure.wbId);
+    results.push({
+      wbId: failure.wbId,
+      dshId: meta?.dshId || '',
+      title: meta?.title || '',
+      action: 'to-dsh',
+      ok: false,
+      error: failure.error,
+    });
+  }
+  return { results, skipped, runId: summary.runId, backupRoot: summary.backupRoot, warnings: summary.warnings || [] };
+}
+
+/** 一键同步（双向）：只有一侧新增才自动同步；分歧/缺失/未知一律跳过。 */
+function linkSync(env, args) {
+  const only = parseOnlyList(args.only);
+  const direction = String(args.direction || 'auto');
+  if (!['auto', 'to-dsh', 'to-wb'].includes(direction)) {
+    throw new Error('direction 只支持 auto / to-dsh / to-wb');
+  }
+  const status = buildLinkStatus(env, { only });
+  const all = status.links;
+  const forward = direction === 'to-wb' ? [] : all.filter((item) => item.direction === 'to-dsh');
+  const reverse = direction === 'to-dsh' ? [] : all.filter((item) => item.direction === 'to-wb');
+  const planned = [
+    ...forward.map((item) => ({ wbId: item.wbId, dshId: item.dshId, title: item.title, action: 'to-dsh', turns: item.wb.newTurns, status: item.status })),
+    ...reverse.map((item) => ({ wbId: item.wbId, dshId: item.dshId, title: item.title, action: 'to-workbuddy', turns: item.dsh.newTurns, status: item.status })),
+  ];
+  if (!args.apply) {
+    return {
+      applied: false,
+      generatedAt: status.generatedAt,
+      dshRunning: status.dshRunning,
+      workbuddyRunning: status.workbuddyRunning,
+      totals: status.totals,
+      planned,
+    };
+  }
+  if (planned.length === 0) {
+    return {
+      applied: true,
+      runId: null,
+      backupRoot: null,
+      ok: 0,
+      failed: 0,
+      skipped: 0,
+      forward: 0,
+      reverse: 0,
+      results: [],
+      warnings: [],
+      totals: status.totals,
+      dshRunning: status.dshRunning,
+      workbuddyRunning: status.workbuddyRunning,
+      message: all.length === 0 ? '还没有已关联的会话，请先导入或建立关联' : '没有需要同步的会话',
+    };
+  }
+  if (isDshRunning()) {
+    throw new Error(`检测到 DeepSeek Harness 正在运行。请先完全退出 DSH（含托盘/后台）后再同步。`);
+  }
+  if (reverse.length > 0 && isWorkBuddyRunning()) {
+    throw new Error(`WorkBuddy 正在运行（有 ${reverse.length} 个会话需要反向同步到 WorkBuddy），请先完全退出 WorkBuddy 后再同步。`);
+  }
+  const runId = newRunId();
+  const { backupsDir, linksFile } = statePaths(env.stateDir);
+  const backupRoot = path.join(backupsDir, runId);
+  fs.mkdirSync(path.join(backupRoot, 'reverse'), { recursive: true });
+  if (fs.existsSync(linksFile)) fs.copyFileSync(linksFile, path.join(backupRoot, 'links.json'));
+  const now = new Date().toISOString();
+  const results = [];
+  const warnings = [];
+  let forwardRunId = null;
+  let forwardBackupRoot = null;
+  if (forward.length > 0) {
+    const fwd = forwardSyncLinked(env, forward);
+    forwardRunId = fwd.runId;
+    forwardBackupRoot = fwd.backupRoot;
+    results.push(...fwd.results, ...fwd.skipped);
+    for (const warning of fwd.warnings) if (warnings.length < 20) warnings.push(warning);
+  }
+  if (reverse.length > 0) {
+    const links = loadLinks(env.stateDir);
+    const ctx = { runId, backupRoot, now, dbBackupDone: false };
+    for (const item of reverse) {
+      const meta = { wbId: item.wbId, dshId: item.dshId, title: item.title || '' };
+      try {
+        results.push(reverseSyncEntry(env, links, item, ctx));
+      } catch (error) {
+        results.push({ ...meta, action: 'to-workbuddy', ok: false, error: error.message });
+        appendRunLog(env.stateDir, { runId, event: 'link_reverse_failed', wbId: item.wbId, dshId: item.dshId, error: error.message });
+      }
+    }
+  }
+  const ok = results.filter((r) => r.ok).length;
+  const skipped = results.filter((r) => r.skipped).length;
+  const failed = results.filter((r) => !r.ok && !r.skipped).length;
+  const summary = {
+    applied: true,
+    runId,
+    backupRoot,
+    forwardRunId,
+    forwardBackupRoot,
+    ok,
+    failed,
+    skipped,
+    forward: results.filter((r) => r.ok && r.action === 'to-dsh').length,
+    reverse: results.filter((r) => r.ok && r.action === 'to-workbuddy').length,
+    results,
+    warnings,
+    totals: status.totals,
+    dshRunning: status.dshRunning,
+    workbuddyRunning: status.workbuddyRunning,
+  };
+  fs.writeFileSync(path.join(backupRoot, 'link-sync-manifest.json'), JSON.stringify({ ...summary, createdAt: now }, null, 2));
+  appendRunLog(env.stateDir, { runId, event: 'link_sync_finished', ok, failed, skipped, forward: summary.forward, reverse: summary.reverse });
+  return summary;
+}
+
+// ---------------------------------------------------------------------------
 // inspect
 // ---------------------------------------------------------------------------
 function inspect(env) {
@@ -1105,6 +1410,46 @@ async function main() {
         console.log(`\ndedupe 完成 (run ${result.runId})：移除 ${result.removedCount} 条；备份与清单: ${result.backupRoot}`);
         console.log('恢复方式：把 removed/ 下的 sessions、projcache 移回 dedupe-manifest.json 记录的 from 路径，并还原同目录的 workspace.json / links.json');
       } else console.log('\n没有重复记录，无需处理');
+    }
+    return;
+  }
+
+  if (cmd === 'link-status') {
+    const result = linkStatus(env, args);
+    if (args.json) console.log(JSON.stringify(result, null, 2)); else printLinkStatus(result);
+    return;
+  }
+
+  if (cmd === 'link') {
+    const result = establishLinks(env, args);
+    if (args.json) console.log(JSON.stringify(result, null, 2));
+    else {
+      console.log(`建立关联：新建 ${result.totals.established}，修复基线 ${result.totals.repaired}，跳过 ${result.totals.skipped}（当前已关联 ${result.totals.linked}）`);
+      for (const item of [...result.established.map((x) => ({ ...x, kind: '新建' })), ...result.repaired.map((x) => ({ ...x, kind: '修复' }))]) {
+        console.log(`  ✓ ${item.kind} ${item.wbId.slice(0, 8)} ↔ ${item.dshId.slice(0, 16)}  共同 ${item.commonTurns} 轮（WB ${item.wbTurns} / DSH ${item.dshTurns}）`);
+      }
+      for (const item of result.skipped.slice(0, 10)) console.log(`  - 跳过 ${item.wbId.slice(0, 8)}：${item.reason}`);
+      if (!result.applied) console.log('（未加 --apply：仅预演，未写入 links.json）');
+      else if (result.backupRoot) console.log(`备份清单: ${result.backupRoot}`);
+    }
+    return;
+  }
+
+  if (cmd === 'link-sync') {
+    const result = linkSync(env, args);
+    if (args.json) console.log(JSON.stringify(result, null, 2));
+    else if (!result.applied) {
+      console.log(`计划同步 ${result.planned.length} 个会话（WorkBuddy→DSH ${result.planned.filter((x) => x.action === 'to-dsh').length}，DSH→WorkBuddy ${result.planned.filter((x) => x.action === 'to-workbuddy').length}）`);
+      for (const item of result.planned.slice(0, 20)) console.log(`  → ${item.wbId.slice(0, 8)} 「${item.title || '(无标题)'}」 ${item.action} ${item.turns} 轮`);
+      console.log('（未加 --apply：仅预演）');
+    } else {
+      console.log(`同步完成：成功 ${result.ok}（→DSH ${result.forward}，→WorkBuddy ${result.reverse}），失败 ${result.failed}，跳过 ${result.skipped}${result.runId ? `；备份 ${result.backupRoot}` : ''}`);
+      if (result.message) console.log(result.message);
+      for (const item of result.results || []) {
+        if (item.ok) console.log(`  ✓ ${item.action === 'to-dsh' ? '→DSH' : '→WorkBuddy'} ${item.wbId.slice(0, 8)} ${item.turns || 0} 轮`);
+        else console.log(`  ${item.skipped ? '-' : '✗'} ${item.wbId.slice(0, 8)} ${item.error || item.reason || '失败'}`);
+      }
+      for (const w of (result.warnings || []).slice(0, 5)) console.log(`  ! ${w}`);
     }
     return;
   }

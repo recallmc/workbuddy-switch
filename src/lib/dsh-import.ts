@@ -1,4 +1,13 @@
-import type { DshImportAction, DshImportActionOp, DshImportPlan, DshImportSyncResult, DshImportVerifyReport } from "./types";
+import type {
+  DshImportAction,
+  DshImportActionOp,
+  DshImportPlan,
+  DshImportSyncResult,
+  DshImportVerifyReport,
+  DshLinkItem,
+  DshLinkState,
+  DshLinkSyncResult,
+} from "./types";
 
 /** 计划动作的筛选条件。 */
 export type DshPlanFilter = "all" | DshImportActionOp;
@@ -115,4 +124,64 @@ export function formatBytes(bytes?: number): string {
     unit += 1;
   }
   return `${value >= 10 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
+}
+
+
+// ---------------------------------------------------------------------------
+// DSH ↔ WorkBuddy 会话关联
+// ---------------------------------------------------------------------------
+
+/** 关联列表的筛选条件（与「关联会话」页的状态筛选同风格）。 */
+export type DshLinkFilter = "all" | "latest" | "wbAhead" | "dshAhead" | "diverge" | "issue";
+
+export type DshLinkBadgeVariant = "success" | "warning" | "destructive" | "secondary";
+
+/** 关联状态 → 中文徽标与语气（与「关联会话」状态徽标一致）。 */
+export function linkStateMeta(status: DshLinkState): { label: string; variant: DshLinkBadgeVariant } {
+  switch (status) {
+    case "latest":
+      return { label: "已一致", variant: "success" };
+    case "workbuddy-ahead":
+      return { label: "WorkBuddy 有新内容", variant: "warning" };
+    case "dsh-ahead":
+      return { label: "DSH 有新内容", variant: "warning" };
+    case "diverge":
+      return { label: "双方有分歧", variant: "destructive" };
+    case "missing":
+      return { label: "文件缺失", variant: "destructive" };
+    default:
+      return { label: "无法校验", variant: "secondary" };
+  }
+}
+
+/** 按筛选条件判断关联项是否展示。 */
+export function matchLinkFilter(item: DshLinkItem, filter: DshLinkFilter): boolean {
+  switch (filter) {
+    case "all":
+      return true;
+    case "latest":
+      return item.status === "latest";
+    case "wbAhead":
+      return item.status === "workbuddy-ahead";
+    case "dshAhead":
+      return item.status === "dsh-ahead";
+    case "diverge":
+      return item.status === "diverge";
+    case "issue":
+      return item.status === "missing" || item.status === "unknown";
+    default:
+      return true;
+  }
+}
+
+/** 一键同步结果文案摘要。 */
+export function summarizeLinkSync(result: DshLinkSyncResult): string {
+  const ok = result.ok ?? 0;
+  const failed = result.failed ?? 0;
+  const skipped = result.skipped ?? 0;
+  if (ok === 0 && failed === 0 && skipped === 0) return result.message || "没有需要同步的会话";
+  const parts = [`成功 ${ok} 个（WorkBuddy→DSH ${result.forward ?? 0}、DSH→WorkBuddy ${result.reverse ?? 0}）`];
+  if (failed > 0) parts.push(`失败 ${failed} 个`);
+  if (skipped > 0) parts.push(`跳过 ${skipped} 个`);
+  return parts.join("，");
 }

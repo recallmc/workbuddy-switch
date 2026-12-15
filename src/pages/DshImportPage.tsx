@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
+  ArrowLeft,
+  ArrowLeftRight,
+  ArrowRight,
   CircleAlert,
   CircleCheck,
   Download,
   Eraser,
   Folder,
   History,
+  Link2,
   ListChecks,
   Loader2,
   RefreshCw,
@@ -38,9 +42,13 @@ import {
   actionBadge,
   formatBytes,
   groupPlanActions,
+  linkStateMeta,
+  matchLinkFilter,
   pendingCount,
+  summarizeLinkSync,
   summarizeSyncResult,
   summarizeVerifyResult,
+  type DshLinkFilter,
   type DshPlanFilter,
   type DshPlanGroup,
 } from "@/lib/dsh-import";
@@ -54,9 +62,24 @@ import type {
   DshImportStatus,
   DshImportSyncResult,
   DshImportVerifyReport,
+  DshLinkApplyResult,
+  DshLinkItem,
+  DshLinkStatusResult,
+  DshLinkSyncResult,
 } from "@/lib/types";
 
-type BusyKey = "refresh" | "plan" | "sync" | "verify" | "dedupe" | "dedupeApply" | "purge" | "rollback";
+type BusyKey =
+  | "refresh"
+  | "plan"
+  | "sync"
+  | "verify"
+  | "dedupe"
+  | "dedupeApply"
+  | "purge"
+  | "rollback"
+  | "linkSync"
+  | "linkApply"
+  | "linksCheck";
 
 const BUSY_LABELS: Record<BusyKey, string> = {
   refresh: "正在读取状态与导入计划…",
@@ -67,6 +90,9 @@ const BUSY_LABELS: Record<BusyKey, string> = {
   dedupeApply: "正在清理重复记录…",
   purge: "正在清除已导入内容…",
   rollback: "正在回滚导入…",
+  linkSync: "正在同步关联会话…",
+  linkApply: "正在建立/修复会话关联…",
+  linksCheck: "正在校验会话关联状态…",
 };
 
 interface ConfirmState {
@@ -215,6 +241,102 @@ function PlanWorkspaceCard({ group }: { group: DshPlanGroup }) {
   );
 }
 
+/** 单个 DSH ↔ WorkBuddy 关联卡片（对应「关联会话」里的会话组卡片）。 */
+function LinkCard({
+  item,
+  busy,
+  syncDisabled,
+  syncHint,
+  onSync,
+}: {
+  item: DshLinkItem;
+  busy: boolean;
+  syncDisabled: boolean;
+  syncHint?: string;
+  onSync: () => void;
+}) {
+  const badge = linkStateMeta(item.status);
+  const actionable = item.direction === "to-dsh" || item.direction === "to-wb";
+  const actionLabel = item.direction === "to-dsh" ? "同步到 DSH" : "同步回 WorkBuddy";
+  return (
+    <Card className="min-w-0 gap-2 rounded-xl px-4 py-3.5 shadow-none">
+      <div className="flex min-w-0 items-start justify-between gap-2">
+        <div className="min-w-0">
+          <div className="truncate text-sm font-semibold" title={item.title || item.wbId}>
+            {item.title || "（无标题）"}
+          </div>
+          <div className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground" title={item.cwd}>
+            {item.cwd || "(未知目录)"}
+          </div>
+        </div>
+        <Badge variant={badge.variant} className="shrink-0 whitespace-nowrap text-[11px]">
+          {badge.label}
+        </Badge>
+      </div>
+      <div className="grid gap-1.5 rounded-lg border border-border/60 bg-muted/25 p-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="inline-flex min-w-0 items-center gap-1.5">
+            <Badge variant="outline" className="h-5 shrink-0 px-1.5 text-[10px] font-medium">
+              WorkBuddy
+            </Badge>
+            <span className="truncate">{item.wb.exists ? `${item.wb.turns ?? "?"} 轮` : "文件缺失"}</span>
+            {item.wb.newTurns > 0 ? (
+              <Badge variant="warning" className="h-5 shrink-0 px-1.5 text-[10px]">
+                +{item.wb.newTurns} 轮
+              </Badge>
+            ) : null}
+          </span>
+          <span className="text-[11px] text-muted-foreground" title={item.wb.path ?? undefined}>
+            {item.wb.exists ? `更新于 ${formatTime(item.wb.updatedAt)}` : "未找到会话文件"}
+          </span>
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="inline-flex min-w-0 items-center gap-1.5">
+            <Badge variant="outline" className="h-5 shrink-0 px-1.5 text-[10px] font-medium">
+              DSH
+            </Badge>
+            <span className="truncate">
+              {item.dsh.exists ? `${item.dsh.turns ?? "?"} 轮 · ${item.dsh.events ?? "?"} 事件` : "文件缺失"}
+            </span>
+            {item.dsh.newTurns > 0 ? (
+              <Badge variant="warning" className="h-5 shrink-0 px-1.5 text-[10px]">
+                +{item.dsh.newTurns} 轮
+              </Badge>
+            ) : null}
+          </span>
+          <span className="text-[11px] text-muted-foreground">上次同步 {formatTime(item.base.syncedAt)}</span>
+        </div>
+      </div>
+      <p className="text-xs leading-5 text-muted-foreground">
+        {item.statusText}
+        {item.aliasCount > 0 ? ` · 另有 ${item.aliasCount} 个 WorkBuddy 副本` : ""}
+      </p>
+      {actionable ? (
+        <div className="flex justify-end">
+          <DemoAction>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={syncDisabled}
+              title={syncHint || actionLabel}
+              onClick={onSync}
+            >
+              {busy ? (
+                <Loader2 className="animate-spin" />
+              ) : item.direction === "to-dsh" ? (
+                <ArrowRight />
+              ) : (
+                <ArrowLeft />
+              )}
+              {busy ? "同步中…" : actionLabel}
+            </Button>
+          </DemoAction>
+        </div>
+      ) : null}
+    </Card>
+  );
+}
+
 export default function DshImportPage() {
   const [status, setStatus] = useState<DshImportStatus | null>(null);
   const [plan, setPlan] = useState<DshImportPlan | null>(null);
@@ -244,6 +366,14 @@ export default function DshImportPage() {
   const [rollbackError, setRollbackError] = useState<string | null>(null);
   const [runsError, setRunsError] = useState<string | null>(null);
 
+  const [linkStatus, setLinkStatus] = useState<DshLinkStatusResult | null>(null);
+  const [linkError, setLinkError] = useState<string | null>(null);
+  const [linkActionError, setLinkActionError] = useState<string | null>(null);
+  const [linkSyncResult, setLinkSyncResult] = useState<DshLinkSyncResult | null>(null);
+  const [linkApplyResult, setLinkApplyResult] = useState<DshLinkApplyResult | null>(null);
+  const [linkFilter, setLinkFilter] = useState<DshLinkFilter>("all");
+  const [linkBusyId, setLinkBusyId] = useState<string | null>(null);
+
   const [confirmSpec, setConfirmSpec] = useState<ConfirmState | null>(null);
 
   const activeTarget = IMPORT_TARGETS[0];
@@ -252,6 +382,27 @@ export default function DshImportPage() {
   const writeDisabled = busyAny || dshRunning;
   const pending = useMemo(() => pendingCount(plan), [plan]);
   const groups = useMemo(() => groupPlanActions(plan, planFilter), [plan, planFilter]);
+
+  const linkTotals = linkStatus?.totals;
+  const linkDshRunning = linkStatus?.dshRunning ?? dshRunning;
+  const linkWbRunning = Boolean(linkStatus?.workbuddyRunning);
+  const linkReverseBlocked = linkWbRunning && (linkTotals?.dshAhead ?? 0) > 0;
+  const linkFilterOptions = useMemo(() => {
+    if (!linkStatus) return [];
+    const t = linkStatus.totals;
+    return [
+      { value: "all" as DshLinkFilter, label: "全部", count: t.linked },
+      { value: "latest" as DshLinkFilter, label: "已一致", count: t.latest },
+      { value: "wbAhead" as DshLinkFilter, label: "WorkBuddy 有新内容", count: t.wbAhead },
+      { value: "dshAhead" as DshLinkFilter, label: "DSH 有新内容", count: t.dshAhead },
+      { value: "diverge" as DshLinkFilter, label: "分歧", count: t.diverge },
+      { value: "issue" as DshLinkFilter, label: "异常", count: t.missing + t.unknown },
+    ];
+  }, [linkStatus]);
+  const visibleLinks = useMemo(
+    () => (linkStatus?.links ?? []).filter((item) => matchLinkFilter(item, linkFilter)),
+    [linkStatus, linkFilter],
+  );
 
   const filterOptions = useMemo(() => {
     if (!plan) return [];
@@ -262,6 +413,16 @@ export default function DshImportPage() {
       { value: "skip" as DshPlanFilter, label: "跳过", count: plan.totals.skip ?? 0 },
     ];
   }, [plan]);
+
+  const refreshLinkStatus = useCallback(async () => {
+    try {
+      const next = await api.dshLinksStatus();
+      setLinkStatus(next);
+      setLinkError(null);
+    } catch (error) {
+      setLinkError(api.asError(error));
+    }
+  }, []);
 
   const reloadRuns = useCallback(async () => {
     try {
@@ -283,7 +444,8 @@ export default function DshImportPage() {
       setLoadError(api.asError(error));
     }
     await reloadRuns();
-  }, [reloadRuns]);
+    await refreshLinkStatus();
+  }, [reloadRuns, refreshLinkStatus]);
 
   useEffect(() => {
     let live = true;
@@ -313,6 +475,16 @@ export default function DshImportPage() {
         }
       } catch (error) {
         if (live) setRunsError(api.asError(error));
+      }
+      if (!live) return;
+      try {
+        const nextLinkStatus = await api.dshLinksStatus();
+        if (live) {
+          setLinkStatus(nextLinkStatus);
+          setLinkError(null);
+        }
+      } catch (error) {
+        if (live) setLinkError(api.asError(error));
       }
     }
     void init();
@@ -346,6 +518,7 @@ export default function DshImportPage() {
       setBusy(null);
     }
     await reloadRuns();
+    await refreshLinkStatus();
   }
 
   async function previewPlan() {
@@ -531,6 +704,114 @@ export default function DshImportPage() {
     });
   }
 
+  async function recheckLinks() {
+    if (busyAny) return;
+    setBusy("linksCheck");
+    setLinkError(null);
+    try {
+      const next = await api.dshLinksStatus();
+      setLinkStatus(next);
+      setLinkError(null);
+      if (next.totals.syncable === 0 && next.totals.diverge === 0 && next.totals.missing + next.totals.unknown === 0) {
+        toast.success("一致性校验通过", { description: `${next.totals.latest} 个关联会话两边内容一致` });
+      } else {
+        toast.info("关联状态已更新", {
+          description: `待同步 ${next.totals.syncable} 个，分歧 ${next.totals.diverge} 个，异常 ${next.totals.missing + next.totals.unknown} 个`,
+        });
+      }
+    } catch (error) {
+      const message = api.asError(error);
+      setLinkError(message);
+      toast.error("校验会话关联状态失败", { description: message });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function runLinkApply() {
+    if (busyAny) return;
+    setBusy("linkApply");
+    setLinkActionError(null);
+    setLinkApplyResult(null);
+    try {
+      const result = await api.dshLinksApply({ apply: true });
+      setLinkApplyResult(result);
+      const changed = result.totals.established + result.totals.repaired;
+      if (changed > 0) {
+        toast.success("会话关联已建立", {
+          description: `新建 ${result.totals.established} 个、修复基线 ${result.totals.repaired} 个${result.totals.skipped > 0 ? `，跳过 ${result.totals.skipped} 个` : ""}`,
+        });
+      } else if (result.totals.skipped > 0) {
+        toast.info("没有可新建的关联，部分对应会话被跳过", { description: result.skipped[0]?.reason });
+      } else {
+        toast.info("所有对应会话均已关联");
+      }
+      if (changed > 0) await reloadAfterMutation();
+      else await refreshLinkStatus();
+    } catch (error) {
+      const message = api.asError(error);
+      setLinkActionError(message);
+      toast.error("建立关联失败", { description: message });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function runLinkSync(only?: string) {
+    if (busyAny) return;
+    setBusy("linkSync");
+    setLinkBusyId(only ?? null);
+    setLinkActionError(null);
+    setLinkSyncResult(null);
+    try {
+      const result = await api.dshLinksSync({ apply: true, ...(only ? { only } : {}) });
+      setLinkSyncResult(result);
+      const failed = result.failed ?? 0;
+      if (failed > 0) toast.warning("关联会话同步完成，但有失败项", { description: summarizeLinkSync(result) });
+      else if ((result.ok ?? 0) > 0) toast.success("关联会话同步完成", { description: summarizeLinkSync(result) });
+      else toast.info(result.message || "没有需要同步的会话");
+      await reloadAfterMutation();
+    } catch (error) {
+      const message = api.asError(error);
+      setLinkActionError(message);
+      toast.error("同步关联会话失败", { description: message });
+    } finally {
+      setBusy(null);
+      setLinkBusyId(null);
+    }
+  }
+
+  function requestLinkSync() {
+    if (busyAny || !linkStatus || !linkTotals) return;
+    if (linkTotals.syncable === 0) return;
+    const totals = linkTotals;
+    setConfirmSpec({
+      title: "一键同步关联会话？",
+      description: (
+        <div className="space-y-2">
+          <p>
+            将同步 {totals.syncable} 个会话：WorkBuddy → DSH {totals.wbAhead} 个，DSH → WorkBuddy {totals.dshAhead} 个。
+          </p>
+          {totals.diverge + totals.missing + totals.unknown > 0 ? (
+            <p>
+              另有 {totals.diverge} 个分歧、{totals.missing + totals.unknown} 个异常将被跳过，不会自动覆盖任何一方。
+            </p>
+          ) : null}
+          <p>
+            需要先完全退出 DSH
+            {totals.dshAhead > 0 ? "；有反向同步目标，WorkBuddy 也需先完全退出" : ""}
+            。同步前会自动备份，可在备份目录中恢复。
+          </p>
+        </div>
+      ),
+      confirmLabel: "确认同步",
+      onConfirm: () => {
+        setConfirmSpec(null);
+        void runLinkSync();
+      },
+    });
+  }
+
   function requestRollback() {
     if (writeDisabled || !rollbackRun) return;
     const target = rollbackRun;
@@ -555,7 +836,7 @@ export default function DshImportPage() {
             <div className="min-w-0">
               <h1 className="text-[28px] font-semibold tracking-tight">DSH 导入</h1>
               <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">
-                集中管理把 WorkBuddy 工作区与会话导入 {activeTarget.title} 的全部操作：预览、执行导入、校验、去重、回滚与清除。
+                集中管理把 WorkBuddy 工作区与会话导入 {activeTarget.title} 的全部操作：预览、执行导入、会话关联与双向同步、校验、去重、回滚与清除。
               </p>
             </div>
             <div className="flex max-w-full flex-wrap items-center justify-end gap-2">
@@ -700,6 +981,237 @@ export default function DshImportPage() {
             </section>
           </>
         ) : null}
+
+        <section aria-labelledby="dsh-links-title" className="mt-8 min-w-0">
+          <div className="mb-4 flex min-w-0 flex-wrap items-center justify-between gap-3">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <h2 id="dsh-links-title" className="text-base font-semibold tracking-tight">
+                会话关联
+              </h2>
+              <Badge
+                variant="secondary"
+                className="h-6 min-w-6 rounded-full border-0 px-1.5 text-[11px] tabular-nums text-muted-foreground shadow-none"
+                aria-label={`${linkTotals?.linked ?? 0} 个已关联会话`}
+              >
+                {linkTotals?.linked ?? 0}
+              </Badge>
+              {linkStatus ? (
+                <span className="text-xs text-muted-foreground">
+                  WorkBuddy ↔ DSH · 一致性校验于 {formatTime(linkStatus.generatedAt)}
+                </span>
+              ) : null}
+            </div>
+            <div className="flex max-w-full flex-wrap items-center justify-end gap-2">
+              <Button variant="outline" size="sm" disabled={busyAny} onClick={() => void recheckLinks()}>
+                {busy === "linksCheck" ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+                {busy === "linksCheck" ? "校验中…" : "校验状态"}
+              </Button>
+              <DemoAction>
+                <Button variant="outline" size="sm" disabled={busyAny} onClick={() => void runLinkApply()}>
+                  {busy === "linkApply" ? <Loader2 className="animate-spin" /> : <Link2 />}
+                  {busy === "linkApply" ? "关联中…" : "建立关联"}
+                </Button>
+              </DemoAction>
+              <DemoAction>
+                <Button
+                  size="sm"
+                  className="shrink-0 bg-brand text-brand-foreground hover:bg-brand/90"
+                  disabled={
+                    busyAny ||
+                    linkDshRunning ||
+                    linkReverseBlocked ||
+                    (linkTotals?.syncable ?? 0) === 0
+                  }
+                  title={
+                    linkDshRunning
+                      ? "请先完全退出 DSH"
+                      : linkReverseBlocked
+                        ? "请先完全退出 WorkBuddy（存在反向同步目标）"
+                        : (linkTotals?.syncable ?? 0) === 0
+                          ? "没有需要同步的关联会话"
+                          : `一键同步（待同步 ${linkTotals?.syncable ?? 0} 个）`
+                  }
+                  onClick={requestLinkSync}
+                >
+                  {busy === "linkSync" && !linkBusyId ? <Loader2 className="animate-spin" /> : <ArrowLeftRight />}
+                  {busy === "linkSync" && !linkBusyId
+                    ? "同步中…"
+                    : `一键同步${(linkTotals?.syncable ?? 0) > 0 ? ` (${linkTotals?.syncable})` : ""}`}
+                </Button>
+              </DemoAction>
+            </div>
+          </div>
+
+          {linkError ? (
+            <Alert variant="destructive" className="mb-3">
+              <CircleAlert />
+              <AlertTitle>读取会话关联状态失败</AlertTitle>
+              <AlertDescription>
+                <p className="break-words">{linkError}</p>
+                <Button variant="outline" size="sm" disabled={busyAny} onClick={() => void refreshLinkStatus()}>
+                  重试
+                </Button>
+              </AlertDescription>
+            </Alert>
+          ) : null}
+
+          {linkWbRunning && (linkTotals?.dshAhead ?? 0) > 0 ? (
+            <Alert variant="warning" className="mb-3">
+              <TriangleAlert />
+              <AlertTitle>WorkBuddy 正在运行</AlertTitle>
+              <AlertDescription>
+                反向同步（DSH → WorkBuddy）需要先完全退出 WorkBuddy（含托盘与后台进程）；正向同步到 DSH 不受影响。
+              </AlertDescription>
+            </Alert>
+          ) : null}
+
+          {linkActionError ? (
+            <Alert variant="destructive" className="mb-3">
+              <CircleAlert />
+              <AlertTitle>关联操作失败</AlertTitle>
+              <AlertDescription>
+                <p className="break-words">{linkActionError}</p>
+              </AlertDescription>
+            </Alert>
+          ) : null}
+
+          {linkSyncResult ? (
+            <Alert variant={(linkSyncResult.failed ?? 0) > 0 ? "destructive" : "success"} className="mb-3">
+              {(linkSyncResult.failed ?? 0) > 0 ? <CircleAlert /> : <CircleCheck />}
+              <AlertTitle>
+                {(linkSyncResult.failed ?? 0) > 0
+                  ? "关联会话同步完成，但有失败项"
+                  : (linkSyncResult.ok ?? 0) > 0
+                    ? "关联会话同步完成"
+                    : "关联会话同步"}
+              </AlertTitle>
+              <AlertDescription>
+                <p>{summarizeLinkSync(linkSyncResult)}</p>
+                {linkSyncResult.backupRoot ? (
+                  <p className="break-all font-mono text-[11px]">{linkSyncResult.backupRoot}</p>
+                ) : null}
+                {(linkSyncResult.results?.length ?? 0) > 0 ? (
+                  <ul className="list-disc space-y-0.5 pl-4 text-xs">
+                    {(linkSyncResult.results ?? []).slice(0, 8).map((item, index) => (
+                      <li key={`${item.wbId}-${index}`} className="break-words">
+                        <span className="font-mono">{item.wbId.slice(0, 8)}</span>{" "}
+                        {item.ok
+                          ? `${item.action === "to-dsh" ? "同步到 DSH" : "反向同步到 WorkBuddy"} ${item.turns ?? 0} 轮`
+                          : item.skipped
+                            ? `跳过：${item.error || item.reason || "已跳过"}`
+                            : `失败：${item.error || "未知错误"}`}
+                      </li>
+                    ))}
+                    {(linkSyncResult.results?.length ?? 0) > 8 ? (
+                      <li>… 其余 {(linkSyncResult.results?.length ?? 0) - 8} 项</li>
+                    ) : null}
+                  </ul>
+                ) : null}
+                {(linkSyncResult.warnings?.length ?? 0) > 0 ? (
+                  <ul className="list-disc space-y-0.5 pl-4 text-xs">
+                    {(linkSyncResult.warnings ?? []).slice(0, 5).map((warning, index) => (
+                      <li key={`${index}-${warning}`} className="break-words">
+                        {warning}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+              </AlertDescription>
+            </Alert>
+          ) : null}
+
+          {linkApplyResult ? (
+            <Alert variant="success" className="mb-3">
+              <CircleCheck />
+              <AlertTitle>会话关联已更新</AlertTitle>
+              <AlertDescription>
+                <p>
+                  新建关联 {linkApplyResult.totals.established} 个，修复基线 {linkApplyResult.totals.repaired} 个，跳过 {linkApplyResult.totals.skipped} 个。
+                </p>
+                {linkApplyResult.skipped.length > 0 ? (
+                  <ul className="list-disc space-y-0.5 pl-4 text-xs">
+                    {linkApplyResult.skipped.slice(0, 5).map((item) => (
+                      <li key={`${item.wbId}-${item.dshId}`} className="break-words">
+                        <span className="font-mono">{item.wbId.slice(0, 8)}</span> {item.reason}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+              </AlertDescription>
+            </Alert>
+          ) : null}
+
+          {!linkStatus && loading ? (
+            <div className="grid gap-3 md:grid-cols-2" aria-label="正在加载会话关联状态">
+              {Array.from({ length: 2 }, (_, index) => (
+                <Card key={index} className="gap-3 rounded-xl px-4 py-3.5 shadow-none">
+                  <Skeleton className="h-4 w-1/2" />
+                  <Skeleton className="h-16 w-full" />
+                  <Skeleton className="h-3 w-2/3" />
+                </Card>
+              ))}
+            </div>
+          ) : linkStatus ? (
+            <>
+              <Tabs
+                value={linkFilter}
+                onValueChange={(value) => setLinkFilter(value as DshLinkFilter)}
+                className="mb-4 min-w-0 max-w-full gap-0"
+              >
+                <TabsList className="h-auto max-w-full flex-wrap justify-start gap-0.5" aria-label="按关联状态筛选">
+                  {linkFilterOptions.map((option) => (
+                    <TabsTrigger key={option.value} value={option.value} className="h-8 gap-1.5 px-2.5 hover:bg-background/60">
+                      {option.label}
+                      <span
+                        className={`rounded-full px-1.5 text-[11px] tabular-nums ${
+                          linkFilter === option.value ? "bg-muted" : "bg-background/70"
+                        }`}
+                      >
+                        {option.count}
+                      </span>
+                    </TabsTrigger>
+                  ))}
+                </TabsList>
+              </Tabs>
+              {visibleLinks.length === 0 ? (
+                <div className="flex min-h-40 flex-col items-center justify-center rounded-xl border border-dashed p-6 text-center">
+                  <p className="max-w-lg text-sm text-muted-foreground">
+                    {linkFilter === "all"
+                      ? "还没有已关联的会话：将 WorkBuddy 会话导入 DSH 后会自动建立关联，也可点击「建立关联」补齐基线。"
+                      : "当前筛选条件下没有匹配的会话"}
+                  </p>
+                  {linkFilter !== "all" ? (
+                    <Button variant="outline" size="sm" className="mt-3" onClick={() => setLinkFilter("all")}>
+                      查看全部
+                    </Button>
+                  ) : null}
+                </div>
+              ) : (
+                <div className="grid min-w-0 gap-3 md:grid-cols-2">
+                  {visibleLinks.map((item) => {
+                    const reverse = item.direction === "to-wb";
+                    const blocked = linkDshRunning || (reverse && linkWbRunning);
+                    const hint = linkDshRunning
+                      ? "请先完全退出 DSH"
+                      : reverse && linkWbRunning
+                        ? "请先完全退出 WorkBuddy"
+                        : undefined;
+                    return (
+                      <LinkCard
+                        key={item.wbId}
+                        item={item}
+                        busy={busy === "linkSync" && linkBusyId === item.wbId}
+                        syncDisabled={busyAny || blocked}
+                        syncHint={hint}
+                        onSync={() => void runLinkSync(item.wbId)}
+                      />
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          ) : null}
+        </section>
 
         <section aria-labelledby="dsh-plan-title" className="mt-8 min-w-0">
           <div className="mb-4 flex flex-wrap items-center gap-2">

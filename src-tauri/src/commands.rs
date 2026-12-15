@@ -1552,3 +1552,39 @@ pub async fn dsh_import_runs() -> Result<Value, String> {
         .await
         .map_err(|error| format!("读取 DSH 导入备份记录失败: {error}"))?
 }
+
+// ---------------------------------------------------------------------------
+// DSH ↔ WorkBuddy 会话关联（状态 / 建立关联 / 双向同步）
+// ---------------------------------------------------------------------------
+
+/// 关联状态与一致性校验。
+#[tauri::command]
+pub async fn dsh_links_status(only: Option<String>) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || dsh_import::links_status(only.as_deref()))
+        .await
+        .map_err(|error| format!("读取 DSH 关联状态失败: {error}"))?
+}
+
+/// 一键同步；`apply` 缺省 false 只出计划。
+#[tauri::command]
+pub async fn dsh_links_sync(
+    apply: Option<bool>,
+    only: Option<String>,
+    direction: Option<String>,
+) -> Result<Value, String> {
+    let apply = apply.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        dsh_import::links_sync(apply, only.as_deref(), direction.as_deref())
+    })
+    .await
+    .map_err(|error| format!("同步 DSH 关联会话失败: {error}"))?
+}
+
+/// 建立 / 修复关联基线。
+#[tauri::command]
+pub async fn dsh_links_apply(apply: Option<bool>) -> Result<Value, String> {
+    let apply = apply.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || dsh_import::links_apply(apply))
+        .await
+        .map_err(|error| format!("建立 DSH 关联失败: {error}"))?
+}

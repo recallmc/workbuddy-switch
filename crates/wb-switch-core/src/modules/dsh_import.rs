@@ -336,6 +336,42 @@ pub fn rollback(run: &str) -> Result<Value, String> {
     run_cli(&["rollback", &format!("--run={run}"), "--json"])
 }
 
+// ---------------------------------------------------------------------------
+// DSH ↔ WorkBuddy 会话关联（状态 / 建立关联 / 双向同步）
+// ---------------------------------------------------------------------------
+
+/// 关联状态：一致性校验（一致 / WorkBuddy 有新内容 / DSH 有新内容 / 分歧 / 缺失 / 未知）。
+pub fn links_status(only: Option<&str>) -> Result<Value, String> {
+    let mut args: Vec<String> = vec!["link-status".into(), "--json".into()];
+    push_only(&mut args, only);
+    run_cli_owned(&args)
+}
+
+/// 一键同步关联会话；`apply=false` 只返回计划。`direction` 缺省 auto。
+pub fn links_sync(apply: bool, only: Option<&str>, direction: Option<&str>) -> Result<Value, String> {
+    let mut args: Vec<String> = vec!["link-sync".into(), "--json".into()];
+    if apply {
+        args.push("--apply".into());
+    }
+    if let Some(direction) = direction.map(str::trim).filter(|d| !d.is_empty()) {
+        if !matches!(direction, "auto" | "to-dsh" | "to-wb") {
+            return Err("direction 只支持 auto / to-dsh / to-wb".to_string());
+        }
+        args.push(format!("--direction={direction}"));
+    }
+    push_only(&mut args, only);
+    run_cli_owned(&args)
+}
+
+/// 建立 / 修复关联基线（`apply=false` 只预演）。
+pub fn links_apply(apply: bool) -> Result<Value, String> {
+    let mut args: Vec<String> = vec!["link".into(), "--json".into()];
+    if apply {
+        args.push("--apply".into());
+    }
+    run_cli_owned(&args)
+}
+
 /// 本工具产生的备份记录（可供回滚的 sync 运行，新的在前）。
 pub fn runs() -> Result<Value, String> {
     let dir = config::store_dir().join(STATE_DIR_NAME).join("backups");
@@ -505,5 +541,10 @@ mod tests {
         let plan = plan(None).expect("plan 应可生成");
         assert!(plan.get("totals").is_some());
         assert!(plan.get("actions").is_some());
+        let links = links_status(None).expect("link-status 应可读取");
+        assert!(links.get("totals").is_some());
+        assert!(links.get("links").is_some());
+        let preview = links_sync(false, None, None).expect("link-sync 预演应可生成");
+        assert_eq!(preview["applied"], false);
     }
 }

@@ -1212,3 +1212,138 @@ export interface DshImportBackupRun {
 export interface DshImportRunsResult {
   runs: DshImportBackupRun[];
 }
+
+// ---------------------------------------------------------------------------
+// DSH ↔ WorkBuddy 会话关联（一致性校验 / 一键同步）
+// ---------------------------------------------------------------------------
+
+export type DshLinkState = "latest" | "workbuddy-ahead" | "dsh-ahead" | "diverge" | "missing" | "unknown";
+export type DshLinkDirection = "none" | "to-dsh" | "to-wb" | "conflict";
+
+export interface DshLinkWbSide {
+  exists: boolean;
+  path: string | null;
+  size: number | null;
+  turns: number | null;
+  newTurns: number;
+  updatedAt: number | null;
+  rewritten: boolean;
+}
+
+export interface DshLinkDshSide {
+  exists: boolean;
+  path: string | null;
+  events: number | null;
+  turns: number | null;
+  newTurns: number;
+  lastSeq: number | null;
+  lastTime: number | null;
+  rewritten: boolean;
+}
+
+export interface DshLinkBase {
+  turns: number | null;
+  wbOffset: number | null;
+  dshSeq: number | null;
+  syncedAt: string | null;
+}
+
+export interface DshLinkItem {
+  wbId: string;
+  dshId: string;
+  title: string;
+  cwd: string;
+  projectKey: string;
+  status: DshLinkState;
+  statusText: string;
+  direction: DshLinkDirection;
+  canSync: boolean;
+  aliasCount: number;
+  wb: DshLinkWbSide;
+  dsh: DshLinkDshSide;
+  base: DshLinkBase;
+}
+
+export interface DshLinkTotals {
+  linked: number;
+  latest: number;
+  wbAhead: number;
+  dshAhead: number;
+  diverge: number;
+  missing: number;
+  unknown: number;
+  syncable: number;
+}
+
+export interface DshLinkStatusResult {
+  generatedAt: string;
+  dshRunning: boolean;
+  workbuddyRunning: boolean;
+  totals: DshLinkTotals;
+  links: DshLinkItem[];
+}
+
+export interface DshLinkSyncResultItem {
+  wbId: string;
+  dshId?: string;
+  title?: string;
+  action: "to-dsh" | "to-workbuddy";
+  ok: boolean;
+  skipped?: boolean;
+  turns?: number;
+  records?: number;
+  images?: number;
+  warnings?: string[];
+  error?: string;
+  reason?: string;
+  backup?: string;
+}
+
+export interface DshLinkSyncPlannedItem {
+  wbId: string;
+  dshId: string;
+  title?: string;
+  action: "to-dsh" | "to-workbuddy";
+  turns?: number;
+  status?: DshLinkState;
+}
+
+export interface DshLinkSyncResult {
+  applied: boolean;
+  generatedAt?: string;
+  dshRunning?: boolean;
+  workbuddyRunning?: boolean;
+  totals?: DshLinkTotals;
+  planned?: DshLinkSyncPlannedItem[];
+  runId?: string | null;
+  backupRoot?: string | null;
+  forwardRunId?: string | null;
+  forwardBackupRoot?: string | null;
+  ok?: number;
+  failed?: number;
+  skipped?: number;
+  forward?: number;
+  reverse?: number;
+  results?: DshLinkSyncResultItem[];
+  warnings?: string[];
+  message?: string;
+}
+
+export interface DshLinkApplyItem {
+  wbId: string;
+  dshId: string;
+  title: string;
+  commonTurns: number;
+  wbTurns: number;
+  dshTurns: number;
+}
+
+export interface DshLinkApplyResult {
+  runId: string;
+  applied: boolean;
+  established: DshLinkApplyItem[];
+  repaired: DshLinkApplyItem[];
+  skipped: { wbId: string; dshId: string; reason: string }[];
+  totals: { established: number; repaired: number; skipped: number; linked: number };
+  backupRoot?: string;
+}

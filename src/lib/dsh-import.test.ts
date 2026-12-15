@@ -1,7 +1,18 @@
 import { describe, expect, it } from "vitest";
 
-import { actionBadge, formatBytes, groupPlanActions, pendingCount, reasonLabel, summarizeSyncResult, summarizeVerifyResult } from "./dsh-import";
-import type { DshImportAction, DshImportPlan } from "./types";
+import {
+  actionBadge,
+  formatBytes,
+  groupPlanActions,
+  linkStateMeta,
+  matchLinkFilter,
+  pendingCount,
+  reasonLabel,
+  summarizeLinkSync,
+  summarizeSyncResult,
+  summarizeVerifyResult,
+} from "./dsh-import";
+import type { DshImportAction, DshImportPlan, DshLinkItem } from "./types";
 
 const action = (patch: Partial<DshImportAction>): DshImportAction => ({
   wbId: "wb-1",
@@ -89,5 +100,43 @@ describe("pendingCount / summarize", () => {
     expect(formatBytes(512)).toBe("512 B");
     expect(formatBytes(2048)).toBe("2.0 KB");
     expect(formatBytes(5 * 1024 * 1024)).toBe("5.0 MB");
+  });
+});
+
+
+describe("会话关联状态辅助", () => {
+  it("linkStateMeta 给出中文徽标与语气", () => {
+    expect(linkStateMeta("latest")).toEqual({ label: "已一致", variant: "success" });
+    expect(linkStateMeta("workbuddy-ahead")).toEqual({ label: "WorkBuddy 有新内容", variant: "warning" });
+    expect(linkStateMeta("dsh-ahead")).toEqual({ label: "DSH 有新内容", variant: "warning" });
+    expect(linkStateMeta("diverge")).toEqual({ label: "双方有分歧", variant: "destructive" });
+    expect(linkStateMeta("missing")).toEqual({ label: "文件缺失", variant: "destructive" });
+    expect(linkStateMeta("unknown")).toEqual({ label: "无法校验", variant: "secondary" });
+  });
+
+  const link = (status: DshLinkItem["status"]): DshLinkItem => ({ status } as DshLinkItem);
+
+  it("matchLinkFilter 按状态筛选（issue 覆盖缺失与未知）", () => {
+    expect(matchLinkFilter(link("latest"), "all")).toBe(true);
+    expect(matchLinkFilter(link("latest"), "latest")).toBe(true);
+    expect(matchLinkFilter(link("latest"), "wbAhead")).toBe(false);
+    expect(matchLinkFilter(link("workbuddy-ahead"), "wbAhead")).toBe(true);
+    expect(matchLinkFilter(link("dsh-ahead"), "dshAhead")).toBe(true);
+    expect(matchLinkFilter(link("diverge"), "diverge")).toBe(true);
+    expect(matchLinkFilter(link("missing"), "issue")).toBe(true);
+    expect(matchLinkFilter(link("unknown"), "issue")).toBe(true);
+    expect(matchLinkFilter(link("latest"), "issue")).toBe(false);
+  });
+
+  it("summarizeLinkSync 汇总双向结果", () => {
+    expect(summarizeLinkSync({ applied: true, ok: 3, failed: 0, skipped: 0, forward: 2, reverse: 1 })).toBe(
+      "成功 3 个（WorkBuddy→DSH 2、DSH→WorkBuddy 1）",
+    );
+    expect(summarizeLinkSync({ applied: true, ok: 1, failed: 1, skipped: 2, forward: 0, reverse: 1 })).toBe(
+      "成功 1 个（WorkBuddy→DSH 0、DSH→WorkBuddy 1），失败 1 个，跳过 2 个",
+    );
+    expect(summarizeLinkSync({ applied: true, ok: 0, failed: 0, skipped: 0, message: "没有需要同步的会话" })).toBe(
+      "没有需要同步的会话",
+    );
   });
 });

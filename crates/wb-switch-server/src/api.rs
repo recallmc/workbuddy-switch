@@ -213,6 +213,9 @@ pub fn router() -> Router {
         .route("/api/dsh-import/dedupe", post(api_dsh_import_dedupe))
         .route("/api/dsh-import/purge", post(api_dsh_import_purge))
         .route("/api/dsh-import/rollback", post(api_dsh_import_rollback))
+        .route("/api/dsh-import/links/status", get(api_dsh_links_status))
+        .route("/api/dsh-import/links/sync", post(api_dsh_links_sync))
+        .route("/api/dsh-import/links/apply", post(api_dsh_links_apply))
         .route("/api/travel/status", get(api_travel_status))
         .route(
             "/api/travel/config",
@@ -1763,6 +1766,50 @@ async fn api_dsh_import_purge() -> Response {
         Ok(Err(error)) => json_err(error, StatusCode::BAD_REQUEST),
         Err(error) => json_err(
             format!("清除 DSH 导入内容失败: {error}"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    }
+}
+
+/// GET /api/dsh-import/links/status —— DSH ↔ WorkBuddy 关联状态（一致性校验）。
+async fn api_dsh_links_status() -> Response {
+    match tokio::task::spawn_blocking(|| dsh_import::links_status(None)).await {
+        Ok(Ok(value)) => json_ok(value),
+        Ok(Err(error)) => json_err(error, StatusCode::BAD_REQUEST),
+        Err(error) => json_err(
+            format!("读取 DSH 关联状态失败: {error}"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    }
+}
+
+/// POST /api/dsh-import/links/sync —— 关联会话一键同步（apply=false 只出计划）。
+async fn api_dsh_links_sync(Json(body): Json<Value>) -> Response {
+    let apply = body.get("apply").and_then(Value::as_bool).unwrap_or(false);
+    let only = body.get("only").and_then(Value::as_str).map(str::to_string);
+    let direction = body.get("direction").and_then(Value::as_str).map(str::to_string);
+    match tokio::task::spawn_blocking(move || {
+        dsh_import::links_sync(apply, only.as_deref(), direction.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(value)) => json_ok(value),
+        Ok(Err(error)) => json_err(error, StatusCode::BAD_REQUEST),
+        Err(error) => json_err(
+            format!("同步 DSH 关联会话失败: {error}"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    }
+}
+
+/// POST /api/dsh-import/links/apply —— 建立 / 修复关联基线。
+async fn api_dsh_links_apply(Json(body): Json<Value>) -> Response {
+    let apply = body.get("apply").and_then(Value::as_bool).unwrap_or(false);
+    match tokio::task::spawn_blocking(move || dsh_import::links_apply(apply)).await {
+        Ok(Ok(value)) => json_ok(value),
+        Ok(Err(error)) => json_err(error, StatusCode::BAD_REQUEST),
+        Err(error) => json_err(
+            format!("建立 DSH 关联失败: {error}"),
             StatusCode::INTERNAL_SERVER_ERROR,
         ),
     }

@@ -24,6 +24,9 @@ import type {
   DshImportStatus,
   DshImportSyncResult,
   DshImportVerifyReport,
+  DshLinkApplyResult,
+  DshLinkStatusResult,
+  DshLinkSyncResult,
   TokenStatistics,
   ErrorLogKind,
   GithubConfig,
@@ -74,6 +77,7 @@ const DEMO_READ_COMMANDS = new Set([
   "get_credit_expiry", "get_credit_statistics", "get_auto_checkin_config",
   "get_token_statistics",
   "dsh_import_status", "dsh_import_plan", "dsh_import_verify", "dsh_import_runs",
+  "dsh_links_status",
   "get_checkin_logs", "get_auto_rotate_config", "rotate_status", "get_rotate_logs",
   "get_github_config", "check_update", "get_launch_at_login_enabled", "switch_progress",
   "get_travel_status", "get_auto_travel_config", "get_rate_limits",
@@ -196,6 +200,9 @@ const ROUTES: Record<string, Route> = {
   dsh_import_dedupe: { method: "POST", path: "/api/dsh-import/dedupe" },
   dsh_import_purge: { method: "POST", path: "/api/dsh-import/purge" },
   dsh_import_rollback: { method: "POST", path: "/api/dsh-import/rollback" },
+  dsh_links_status: { method: "GET", path: "/api/dsh-import/links/status" },
+  dsh_links_sync: { method: "POST", path: "/api/dsh-import/links/sync" },
+  dsh_links_apply: { method: "POST", path: "/api/dsh-import/links/apply" },
   get_travel_status: { method: "GET", path: "/api/travel/status" },
   get_auto_travel_config: { method: "GET", path: "/api/travel/config" },
   save_auto_travel_config: { method: "POST", path: "/api/travel/config" },
@@ -811,6 +818,31 @@ export function dshImportRollback(run: string): Promise<DshImportRollbackResult>
 /** 可回滚的备份运行列表（新的在前）。 */
 export function dshImportRuns(): Promise<DshImportRunsResult> {
   return call("dsh_import_runs");
+}
+
+// ---------------------------------------------------------------------------
+// DSH ↔ WorkBuddy 会话关联
+// ---------------------------------------------------------------------------
+
+/** 关联状态与一致性校验（只读）。 */
+export function dshLinksStatus(): Promise<DshLinkStatusResult> {
+  return call("dsh_links_status");
+}
+
+/** 一键同步关联会话；`apply=false` 只预演。 */
+export function dshLinksSync(args: {
+  apply: boolean;
+  only?: string;
+  direction?: "auto" | "to-dsh" | "to-wb";
+}): Promise<DshLinkSyncResult> {
+  if (demoModeEnabled) return Promise.reject(new Error(DEMO_UNAVAILABLE_MESSAGE));
+  return call("dsh_links_sync", args);
+}
+
+/** 建立 / 修复关联基线。 */
+export function dshLinksApply(args: { apply: boolean }): Promise<DshLinkApplyResult> {
+  if (demoModeEnabled) return Promise.reject(new Error(DEMO_UNAVAILABLE_MESSAGE));
+  return call("dsh_links_apply", args);
 }
 
 /** 打开系统设置授权面板（桌面端专用；webui 模式由服务进程权限决定，无操作）。 */

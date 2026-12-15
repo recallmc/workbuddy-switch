@@ -52,11 +52,42 @@ node tools/wb-dsh-sync/cli.mjs purge
 
 # 现状概览
 node tools/wb-dsh-sync/cli.mjs inspect
+
+# 会话关联（DSH ↔ WorkBuddy）：一致性状态 / 建立关联 / 一键双向同步
+node tools/wb-dsh-sync/cli.mjs link-status
+node tools/wb-dsh-sync/cli.mjs link --apply            # 为对应会话补齐/修复关联基线
+node tools/wb-dsh-sync/cli.mjs link-sync --apply       # 一键同步：WB 有新内容→DSH；DSH 有新内容→反向同步回 WB
+node tools/wb-dsh-sync/cli.mjs link-sync --apply --only=<wbId前缀> --direction=to-wb
 ```
 
 选项：`--wb-home=<dir>`（默认 `~/.workbuddy`）、`--dsh-home=<dir>`（默认 `$DSH_HOME` 或 `~/.dsh-home`）、
 `--state-dir=<dir>`（默认 `~/.wb-switch/dsh_import`）、`--active-window=<分钟>`（默认 10）、
-`--no-title-sync`、`--no-dedupe`、`--json`、`--all`。
+`--no-title-sync`、`--no-dedupe`、`--json`、`--all`、`--direction=<auto|to-dsh|to-wb>`。
+
+## 会话关联（DSH ↔ WorkBuddy 双向同步）
+
+导入建立的 `links.json` 条目同时是**关联记录**与**同步基线**：`wbOffset/wbDigest` 是 WorkBuddy 已同步前缀，
+`lastSeq/lastTime` 是 DSH 已同步事件水位。`link-status` 只读双方增量并按「关联会话」同款语义判定：
+
+| 状态 | 含义 | 可同步方向 |
+|---|---|---|
+| `latest` | 两边一致 | — |
+| `workbuddy-ahead` | WorkBuddy 新增轮次（前缀未变） | `to-dsh` |
+| `dsh-ahead` | DSH 新增用户提问（`seq > lastSeq`） | `to-wb`（反向同步） |
+| `diverge` | 双方都有新增，或任一侧基线被重写/回退 | 不自动同步（保护双方数据） |
+| `missing` | 任一侧会话文件不存在 | — |
+| `unknown` | 缺基线 / 日志不可读 / 无法归属的 DSH 变更 | — |
+
+- **一键同步**：`link-sync --apply` 仅同步单侧有新增的会话；正向复用既有增量导入（写前 DSH 官方校验），
+  反向把 DSH 新增轮次转回 WorkBuddy JSONL（`user`/`assistant` 消息、reasoning、`function_call`/`function_call_result`、
+  用户图片复制回 `~/.workbuddy/blobs` 并写 `image_blob_ref`）再追加到对应会话文件，更新会话 `updated_at`
+  并推进基线。分歧/缺失/未知一律跳过并在结果里报告。
+- **运行门禁**：写入要求 DSH 完全退出；存在反向同步目标时还要求 WorkBuddy 完全退出（两者写入前都会校验）。
+- **活跃会话**：WorkBuddy 仍在生成 / 近期修改的会话只提示「有新内容」，不会自动同步（避免把半截轮次写进 DSH）；空闲后再执行同步即可。
+- **备份**：每次 `link-sync` 在 `~/.wb-switch/dsh_import/backups/<runId>/` 保留 `links.json`、
+  `reverse/<wbId>.jsonl`、`workbuddy.db*` 与 `link-sync-manifest.json`，可手工恢复；正向部分仍可由 `rollback` 回滚。
+- **建立关联**：`link --apply` 为 `session-<wbId>` 的 DSH 会话按「用户提问公共前缀」补齐/修复基线
+  （旧导入缺基线的条目也能恢复）；两边没有相同用户提问的配对会被跳过并说明原因。
 
 ## 映射约定
 

@@ -1,7 +1,7 @@
 import type {
   AccountMeta, AppStatus, AutoRotateConfig, CheckinConfig, CheckinLog,
   CodeBuddyCliStatus, CodeBuddyCliSwitchResult, CodeBuddyCnIdeStatus, CreditExpiry, CreditOfficialUsageModel, CreditStatistics,
-  DisplayField, DshImportPlan, DshImportRunsResult, DshImportStatus, DshImportVerifyReport,
+  DisplayField, DshImportPlan, DshImportRunsResult, DshImportStatus, DshImportVerifyReport, DshLinkStatusResult,
   GithubConfig, RateLimitHookStatus, RateLimitsPayload, RotateLog, RotateStatus, TokenStatistics, TokenStatsGroup, TokenStatsRequestRow, TokenStatsSource, TokenStatsTotals,
   Session, SessionLinkPreviewGroup, SessionLinksPreview, SessionSyncVerdict, SessionGroupClient, SessionGroupSummary, SessionGroupDetail, SessionGroupList, SessionGroupPairPreview, SessionMemberVersionStatus, TravelConfig, TravelStatus, VscodeExtStatus, VscodeSessionList,
 } from "./types";
@@ -840,6 +840,40 @@ function demoDshImportVerify(): DshImportVerifyReport {
   };
 }
 
+function demoDshLinksStatus(): DshLinkStatusResult {
+  const cwd = "D:////WB_WorkSpace////疑难解答";
+  const make = (
+    wbId: string, title: string, status: DshLinkStatusResult["links"][number]["status"],
+    statusText: string, direction: DshLinkStatusResult["links"][number]["direction"],
+    wbTurns: number, dshTurns: number, wbNew: number, dshNew: number, updatedAt: number,
+  ): DshLinkStatusResult["links"][number] => ({
+    wbId,
+    dshId: `session-${wbId}`,
+    title,
+    cwd,
+    projectKey: "--D-WB_WorkSpace-~7591~96BE~89E3~7B54--",
+    status,
+    statusText,
+    direction,
+    canSync: direction === "to-dsh" || direction === "to-wb",
+    aliasCount: 0,
+    wb: { exists: true, path: "/demo/.workbuddy/projects/demo.jsonl", size: 6246752, turns: wbTurns, newTurns: wbNew, updatedAt, rewritten: false },
+    dsh: { exists: true, path: "/demo/dsh-home/sessions/demo/session.v4.jsonl.zstd", events: dshTurns * 40, turns: dshTurns, newTurns: dshNew, lastSeq: dshTurns * 40, lastTime: updatedAt, rewritten: false },
+    base: { turns: Math.min(wbTurns, dshTurns) - Math.max(wbNew, dshNew), wbOffset: 6000000, dshSeq: Math.max(wbTurns, dshTurns) * 40, syncedAt: "2026-12-15T12:00:00.000Z" },
+  });
+  return {
+    generatedAt: "2026-12-15T13:30:00.000Z",
+    dshRunning: false,
+    workbuddyRunning: false,
+    totals: { linked: 3, latest: 1, wbAhead: 1, dshAhead: 1, diverge: 0, missing: 0, unknown: 0, syncable: 2 },
+    links: [
+      make("demo-link-wb", "RustDesk", "workbuddy-ahead", "WorkBuddy 新增 2 轮，可同步到 DSH", "to-dsh", 86, 84, 2, 0, 1796187670588),
+      make("demo-link-dsh", "标注", "dsh-ahead", "DSH 新增 1 轮，可反向同步到 WorkBuddy", "to-wb", 43, 44, 0, 1, 1796100000000),
+      make("demo-link-sync", "磁盘清理", "latest", "两边内容一致（49 轮）", "none", 49, 49, 0, 0, 1796187670588),
+    ],
+  };
+}
+
 function demoDshImportRuns(): DshImportRunsResult {
   return {
     runs: [
@@ -1051,6 +1085,7 @@ export function screenshotDemoResponse(command: string, args?: Record<string, un
     case "dsh_import_plan": return demoDshImportPlan();
     case "dsh_import_verify": return demoDshImportVerify();
     case "dsh_import_runs": return demoDshImportRuns();
+    case "dsh_links_status": return demoDshLinksStatus();
     case "get_launch_at_login_enabled": return true;
     case "switch_progress": return { running: false, progress: null };
     default: throw new Error(`演示模式缺少只读数据: ${command}`);
