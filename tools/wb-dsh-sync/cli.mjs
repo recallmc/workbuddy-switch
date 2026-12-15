@@ -18,6 +18,7 @@ import { makeImageResolver } from './lib/images.mjs';
 import { statePaths, loadLinks, saveLinks, appendRunLog, newRunId } from './lib/links.mjs';
 import { findDshExe, validateSessionLogs } from './lib/validate.mjs';
 import { writeTitleCheckpoint, checkTitleCheckpoint, projcacheFile } from './lib/projcache.mjs';
+import { wbTurnFingerprints, dshTurnFingerprints, groupDuplicates, pickCanonical } from './lib/fingerprint.mjs';
 import { WB_WORKSPACE_SUFFIX, workspaceTitle } from './lib/naming.mjs';
 
 const ACTIVE_WINDOW_MS = 10 * 60 * 1000;
@@ -26,7 +27,7 @@ const VERSION = '0.2.0';
 const HELP = `wb-dsh-sync ${VERSION} — 把 WorkBuddy 的工作区与会话导入 DSH（DeepSeek Harness）
 
 用法:
-  node tools/wb-dsh-sync/cli.mjs <plan|sync|verify|rollback|purge|inspect> [选项]
+  node tools/wb-dsh-sync/cli.mjs <plan|sync|verify|rollback|purge|dedupe|inspect> [选项]
 
 命令:
   plan        只读：扫描并输出将要做的事（新增/追加/跳过原因），不改任何文件
@@ -35,6 +36,7 @@ const HELP = `wb-dsh-sync ${VERSION} — 把 WorkBuddy 的工作区与会话导�
               附件引用、投影缓存标题（侧栏标题来源）
   rollback    按备份回滚某次 sync（--run <runId>）
   purge       移除本工具导入的全部会话/工作区/投影缓存（移到备份目录，可恢复），用于重新导入
+  dedupe      清理 DSH 侧「同一对话的多条记录」：按轮次指纹分组，保留最完整的一条，其余移入备份目录
   inspect     概览：WorkBuddy / DSH / 映射表现状
 
 选项:
@@ -199,30 +201,37 @@ function buildPlan(env) {
     candidates.push({
       action, info, row,
       digest: parsed.contentDigest,
+      fps: wbTurnFingerprints(parsed.turns),
       turns: parsed.turns.length,
       completeEnd: parsed.completeEnd,
       prefixDigestNow: sha256(buf.subarray(0, parsed.completeEnd)),
     });
   }
 
-  // 第 2 遍：同一对话的跨账号副本去重（同 cwd + 同内容摘要）
+  // 第 2 遍：同一对话的副本去重。
+  // 判定用「轮次指纹序列」而非精确内容摘要 —— 副本正文内嵌各自 sessionId/请求哈希，
+  // 且副本轮数可能不同（前缀关系），逐字节摘要必然失效（详见 lib/fingerprint.mjs）。
   const canonicalOf = new Map(); // aliasWbId -> canonicalWbId
   const aliasesOf = new Map(); // canonicalWbId -> [aliasWbId]
   if (!env.noDedupe) {
-    const groups = new Map();
+    const byCwd = new Map();
     for (const c of candidates) {
-      const key = `${c.action.cwd}\u0000${c.digest}`;
-      if (!groups.has(key)) groups.set(key, []);
-      groups.get(key).push(c);
+      if (!byCwd.has(c.action.cwd)) byCwd.set(c.action.cwd, []);
+      byCwd.get(c.action.cwd).push({
+        key: c.action.wbId,
+        id: c.action.wbId,
+        fps: c.fps,
+        updatedAt: c.action.updatedAt,
+        ref: c,
+      });
     }
-    for (const group of groups.values()) {
-      if (group.length < 2) continue;
-      // 规范副本：更新时间最新者；并列取 id 字典序最小（稳定）
-      group.sort((a, b) => (b.action.updatedAt - a.action.updatedAt) || (a.action.wbId < b.action.wbId ? -1 : 1));
-      const canonical = group[0];
-      const aliases = group.slice(1).map((g) => g.action.wbId);
-      aliasesOf.set(canonical.action.wbId, aliases);
-      for (const alias of aliases) canonicalOf.set(alias, canonical.action.wbId);
+    for (const list of byCwd.values()) {
+      for (const group of groupDuplicates(list)) {
+        const { canonical, aliases } = pickCanonical(list, group);
+        const canon = list[canonical];
+        aliasesOf.set(canon.id, aliases.map((i) => list[i].id));
+        for (const i of aliases) canonicalOf.set(list[i].id, canon.id);
+      }
     }
   }
 
@@ -235,12 +244,27 @@ function buildPlan(env) {
     const canonId = canonicalOf.get(wbId);
     if (canonId) {
       if (prev?.aliasOf) { skip(action, 'alias', { aliasOf: prev.aliasOf }); continue; }
+      // 历史遗留：此前按精确摘要去重未能识别，已作为正式会话导入过 → 现在需要清理
+      if (prev && !prev.aliasOf) {
+        skip(action, 'dup-imported', { aliasOf: canonId, dshSessionId: prev.dshSessionId });
+        continue;
+      }
       skip(action, `dup-of-${canonId.slice(0, 8)}`, { aliasOf: canonId });
       continue;
     }
 
     if (!prev) {
       if (c.turns === 0) { skip(action, 'no-turns'); continue; }
+      // 防护：本会话未导入，但同组的某个副本已作为正式会话导入过。
+      // 此时再新建会产生第二条记录 —— 必须跳过，交由 dedupe 清理重复项后再统一导入。
+      const importedAlias = (aliasesOf.get(wbId) || []).find((id) => {
+        const e = links.sessions[id];
+        return e && !e.aliasOf && e.dshSessionId;
+      });
+      if (importedAlias) {
+        skip(action, 'alias-already-imported', { aliasOf: importedAlias, dshSessionId: links.sessions[importedAlias].dshSessionId });
+        continue;
+      }
       const ex = dsh.map.get(action.dshId);
       if (ex) { skip(action, 'id-exists-unlinked', { dshPath: ex.dir }); continue; }
       action.op = 'create';
@@ -635,13 +659,41 @@ function verify(env, args) {
     warnings.push('未找到 DSH 可执行文件，未执行官方 validateSessionLog');
   }
 
+  // 重复会话检测：同一 cwd 下指纹序列存在前缀包含关系即为同一对话的多条记录。
+  // 这是防止重复导入复发的守门检查 —— 只要出现就直接判错误。
+  const duplicates = [];
+  {
+    const byCwd = new Map();
+    for (const job of jobs) {
+      const cwd = job.header.cwd || '';
+      if (!byCwd.has(cwd)) byCwd.set(cwd, []);
+      byCwd.get(cwd).push({ id: job.id, fps: dshTurnFingerprints(job.events), updatedAt: Number(job.header.createdAt) || 0 });
+    }
+    for (const [cwd, list] of byCwd) {
+      for (const group of groupDuplicates(list)) {
+        const { canonical, aliases } = pickCanonical(list, group);
+        duplicates.push({
+          cwd,
+          canonical: list[canonical].id,
+          duplicates: aliases.map((i) => list[i].id),
+          turns: [list[canonical].fps.length, ...aliases.map((i) => list[i].fps.length)],
+        });
+      }
+    }
+  }
+  for (const d of duplicates) {
+    errors.push(
+      `重复导入：cwd=${d.cwd} 下 ${d.duplicates.length + 1} 条记录实为同一对话（规范 ${d.canonical.slice(0, 16)}…，重复 ${d.duplicates.map((x) => x.slice(0, 16) + '…').join(', ')}）`,
+    );
+  }
+
   // 映射对账
   for (const [wbId, entry] of Object.entries(links.sessions)) {
     const ex = scan.map.get(entry.dshSessionId);
     if (!ex || !ex.file) errors.push(`links 登记的 ${wbId} 对应会话文件不存在`);
   }
 
-  return { ok: errors.length === 0, errors, warnings, checked, emptyProjectDirs: scan.emptyProjectDirs };
+  return { ok: errors.length === 0, errors, warnings, checked, duplicates, emptyProjectDirs: scan.emptyProjectDirs };
 }
 
 function printVerify(report) {
@@ -652,6 +704,14 @@ function printVerify(report) {
   }
   for (const w of report.warnings.slice(0, 10)) console.log(`! ${w}`);
   for (const e of report.errors.slice(0, 20)) console.log(`✗ ${e}`);
+  if (report.duplicates?.length) {
+    console.log(`\n重复会话组 ${report.duplicates.length} 个：`);
+    for (const d of report.duplicates.slice(0, 10)) {
+      console.log(`  ${d.cwd}`);
+      console.log(`    保留 ${d.canonical.slice(0, 20)}…  轮数 ${d.turns[0]}`);
+      d.duplicates.forEach((x, i) => console.log(`    重复 ${x.slice(0, 20)}…  轮数 ${d.turns[i + 1]}`));
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -774,6 +834,131 @@ function purge(env) {
 }
 
 // ---------------------------------------------------------------------------
+// dedupe：清理 DSH 侧「同一对话的多条记录」
+// ---------------------------------------------------------------------------
+// 为什么需要独立命令：plan 的去重只作用于通过基础过滤的候选会话，
+// 而 dsh-modified / active-recent / active-working 的会话在去重前就被跳过了 ——
+// 它们的重复记录永远不会被 plan 识别。dedupe 直接扫 DSH 磁盘上的全部会话，
+// 按轮次指纹分组后移除多余副本，与 WorkBuddy 侧过滤无关。
+function dedupe(env, args) {
+  const state = loadWorkspaceState(env.dshHome);
+  const scan = scanDshSessions(env.dshHome);
+  const links = loadLinks(env.stateDir);
+  const { backupsDir, linksFile } = statePaths(env.stateDir);
+  const now = new Date().toISOString();
+
+  // 只处理本工具导入的会话，绝不碰 DSH 原生会话
+  const importedIds = new Set(Object.values(links.sessions).map((s) => s.dshSessionId));
+  const byCwd = new Map();
+  for (const [sid, ex] of scan.map) {
+    if (!ex.file) continue;
+    if (!importedIds.has(sid)) continue;
+    let log;
+    try { log = readDshLog(fs.readFileSync(ex.file)); } catch { continue; }
+    const fps = dshTurnFingerprints(log.events);
+    if (fps.length === 0) continue; // 无用户消息，不参与判定
+    const cwd = log.header.cwd || '';
+    if (!byCwd.has(cwd)) byCwd.set(cwd, []);
+    byCwd.get(cwd).push({ id: sid, fps, updatedAt: Number(log.header.createdAt) || 0, dir: ex.dir, projectKey: ex.projectKey });
+  }
+
+  const groups = [];
+  for (const [cwd, list] of byCwd) {
+    for (const group of groupDuplicates(list)) {
+      const { canonical, aliases } = pickCanonical(list, group);
+      groups.push({
+        cwd,
+        canonical: list[canonical],
+        duplicates: aliases.map((i) => list[i]),
+      });
+    }
+  }
+
+  const plan = {
+    groups: groups.map((g) => ({
+      cwd: g.cwd,
+      keep: g.canonical.id,
+      keepTurns: g.canonical.fps.length,
+      remove: g.duplicates.map((d) => ({ id: d.id, turns: d.fps.length })),
+    })),
+    totalRemove: groups.reduce((n, g) => n + g.duplicates.length, 0),
+  };
+
+  if (!args.apply) return { ...plan, applied: false };
+  if (isDshRunning()) throw new Error('DSH 正在运行，先完全退出（含托盘/后台）再 dedupe --apply');
+  if (plan.totalRemove === 0) return { ...plan, applied: true, runId: null };
+
+  const runId = newRunId();
+  const root = path.join(backupsDir, runId);
+  const removedRoot = path.join(root, 'removed');
+  fs.mkdirSync(removedRoot, { recursive: true });
+  fs.copyFileSync(env.dshPaths.workspaceJson, path.join(root, 'workspace.json'));
+  if (fs.existsSync(linksFile)) fs.copyFileSync(linksFile, path.join(root, 'links.json'));
+
+  const manifest = {
+    runId, createdAt: now, dshHome: env.dshHome, stateDir: env.stateDir,
+    workspaceBackup: path.join(root, 'workspace.json'),
+    linksBackup: fs.existsSync(linksFile) ? path.join(root, 'links.json') : null,
+    removed: [], projcache: [],
+  };
+
+  const removeIds = new Set(groups.flatMap((g) => g.duplicates.map((d) => d.id)));
+  for (const g of groups) {
+    for (const d of g.duplicates) {
+      if (d.dir && fs.existsSync(d.dir)) {
+        const dest = path.join(removedRoot, 'sessions', d.projectKey, path.basename(d.dir));
+        movePath(d.dir, dest);
+        manifest.removed.push({ dshId: d.id, from: d.dir, to: dest, keptInstead: g.canonical.id });
+      }
+      const pc = projcacheFile(env.dshHome, d.id);
+      if (fs.existsSync(pc)) {
+        const dest = path.join(removedRoot, 'projcache', path.basename(pc));
+        movePath(pc, dest);
+        manifest.projcache.push({ dshId: d.id, from: pc, to: dest });
+      }
+    }
+  }
+
+  // workspace.json：摘掉被移除的会话
+  for (const ws of Object.values(state.tables.workspaces)) {
+    const before = ws.sessionIds.length;
+    ws.sessionIds = ws.sessionIds.filter((sid) => !removeIds.has(sid));
+    if (ws.sessionIds.length !== before) ws.updatedAt = now;
+  }
+  state.global.archivedSessionIds = (state.global.archivedSessionIds || []).filter((sid) => !removeIds.has(sid));
+  state.global.pinnedSessionIds = (state.global.pinnedSessionIds || []).filter((sid) => !removeIds.has(sid));
+
+  const inv = validateWorkspaceState(state, env.dshHome);
+  if (inv.errors.length > 0) {
+    throw new Error(`dedupe 后 workspace.json 不变量校验失败，已中止写入：\n  - ${inv.errors.join('\n  - ')}`);
+  }
+  writeJsonAtomic(env.dshPaths.workspaceJson, state);
+
+  // links：被移除的会话改登记为规范副本的别名（保留可追溯性）
+  for (const g of groups) {
+    for (const d of g.duplicates) {
+      for (const [wbId, entry] of Object.entries(links.sessions)) {
+        if (entry.dshSessionId !== d.id) continue;
+        links.sessions[wbId] = {
+          aliasOf: Object.keys(links.sessions).find((k) => links.sessions[k].dshSessionId === g.canonical.id) || null,
+          dshSessionId: g.canonical.id,
+          cwd: entry.cwd,
+          title: entry.title,
+          alias: true,
+          dedupedAt: now,
+        };
+      }
+    }
+  }
+  links.updatedAt = now;
+  saveLinks(env.stateDir, links);
+
+  fs.writeFileSync(path.join(root, 'dedupe-manifest.json'), JSON.stringify(manifest, null, 2));
+  appendRunLog(env.stateDir, { runId, event: 'dedupe', removed: manifest.removed.length, groups: groups.length });
+  return { ...plan, applied: true, runId, backupRoot: root, removedCount: manifest.removed.length };
+}
+
+// ---------------------------------------------------------------------------
 // inspect
 // ---------------------------------------------------------------------------
 function inspect(env) {
@@ -856,6 +1041,25 @@ async function main() {
       console.log(`purge 完成 (run ${result.runId})：移除会话 ${result.sessions.length} 个、投影缓存 ${result.projcache.length} 个、工作区 ${result.workspacesRemoved.length} 个、空 project 目录 ${result.emptyProjectDirsRemoved.length} 个`);
       console.log(`备份与清单: ${result.backupRoot}`);
       console.log('恢复方式：把 removed/ 下的 sessions、projcache 移回 purge-manifest.json 记录的 from 路径，并还原同目录的 workspace.json / links.json');
+    }
+    return;
+  }
+
+  if (cmd === 'dedupe') {
+    const result = dedupe(env, args);
+    if (args.json) console.log(JSON.stringify(result, null, 2));
+    else {
+      console.log(`重复会话组 ${result.groups.length} 个，待移除重复记录 ${result.totalRemove} 条`);
+      for (const g of result.groups.slice(0, 20)) {
+        console.log(`  ${g.cwd}`);
+        console.log(`    保留 ${g.keep.slice(0, 22)}…（${g.keepTurns} 轮）`);
+        for (const r of g.remove) console.log(`    移除 ${r.id.slice(0, 22)}…（${r.turns} 轮）`);
+      }
+      if (!result.applied) console.log('\n（未加 --apply：仅计划，未写入任何文件）');
+      else if (result.runId) {
+        console.log(`\ndedupe 完成 (run ${result.runId})：移除 ${result.removedCount} 条；备份与清单: ${result.backupRoot}`);
+        console.log('恢复方式：把 removed/ 下的 sessions、projcache 移回 dedupe-manifest.json 记录的 from 路径，并还原同目录的 workspace.json / links.json');
+      } else console.log('\n没有重复记录，无需处理');
     }
     return;
   }
