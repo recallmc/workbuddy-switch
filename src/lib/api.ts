@@ -16,6 +16,14 @@ import type {
   CreditExpiry,
   CreditStatistics,
   DisplayField,
+  DshImportDedupeResult,
+  DshImportPlan,
+  DshImportPurgeResult,
+  DshImportRollbackResult,
+  DshImportRunsResult,
+  DshImportStatus,
+  DshImportSyncResult,
+  DshImportVerifyReport,
   TokenStatistics,
   ErrorLogKind,
   GithubConfig,
@@ -65,6 +73,7 @@ const DEMO_READ_COMMANDS = new Set([
   "get_status", "get_accounts", "get_codebuddy_cli_status", "get_codebuddy_cn_ide_status", "get_codebuddy_ide_status", "get_vscode_ext_status", "get_jetbrains_status", "list_vscode_sessions", "list_codebuddy_ide_sessions", "list_codebuddy_intl_ide_sessions", "vscode_session_links_preview", "codebuddy_ide_session_links_preview", "codebuddy_intl_ide_session_links_preview", "list_account_sessions", "session_links_preview_cross", "list_session_groups", "get_session_group", "preview_session_group_pair", "get_checkin_status",
   "get_credit_expiry", "get_credit_statistics", "get_auto_checkin_config",
   "get_token_statistics",
+  "dsh_import_status", "dsh_import_plan", "dsh_import_verify", "dsh_import_runs",
   "get_checkin_logs", "get_auto_rotate_config", "rotate_status", "get_rotate_logs",
   "get_github_config", "check_update", "get_launch_at_login_enabled", "switch_progress",
   "get_travel_status", "get_auto_travel_config", "get_rate_limits",
@@ -179,6 +188,14 @@ const ROUTES: Record<string, Route> = {
   list_notifications: { method: "GET", path: "/api/notifications" },
   record_notification: { method: "POST", path: "/api/notifications/record" },
   clear_notifications: { method: "POST", path: "/api/notifications/clear" },
+  dsh_import_status: { method: "GET", path: "/api/dsh-import/status" },
+  dsh_import_runs: { method: "GET", path: "/api/dsh-import/runs" },
+  dsh_import_plan: { method: "POST", path: "/api/dsh-import/plan" },
+  dsh_import_sync: { method: "POST", path: "/api/dsh-import/sync" },
+  dsh_import_verify: { method: "POST", path: "/api/dsh-import/verify" },
+  dsh_import_dedupe: { method: "POST", path: "/api/dsh-import/dedupe" },
+  dsh_import_purge: { method: "POST", path: "/api/dsh-import/purge" },
+  dsh_import_rollback: { method: "POST", path: "/api/dsh-import/rollback" },
   get_travel_status: { method: "GET", path: "/api/travel/status" },
   get_auto_travel_config: { method: "GET", path: "/api/travel/config" },
   save_auto_travel_config: { method: "POST", path: "/api/travel/config" },
@@ -746,6 +763,54 @@ export function deleteSessionGroup(args: {
 }): Promise<{ status: "groupRemoved"; client: SessionGroupClient; groupId: string; removed: number }> {
   if (demoModeEnabled) return Promise.reject(new Error(DEMO_UNAVAILABLE_MESSAGE));
   return call("delete_session_group", args as unknown as Record<string, unknown>);
+}
+
+// ---------------------------------------------------------------------------
+// DSH 导入（WorkBuddy 工作区/会话 → DeepSeek Harness）
+// ---------------------------------------------------------------------------
+
+/** 状态概览：WorkBuddy / DSH / 映射表 + DSH 是否正在运行。 */
+export function dshImportStatus(): Promise<DshImportStatus> {
+  return call("dsh_import_status");
+}
+
+/** 只读导入计划（create / append / skip 与工作区计划）。 */
+export function dshImportPlan(args?: { only?: string }): Promise<DshImportPlan> {
+  return call("dsh_import_plan", args);
+}
+
+/** 执行导入；`apply=false` 时 CLI 只做预演，不写入任何文件。 */
+export function dshImportSync(args: { apply: boolean; only?: string }): Promise<DshImportSyncResult> {
+  if (demoModeEnabled) return Promise.reject(new Error(DEMO_UNAVAILABLE_MESSAGE));
+  return call("dsh_import_sync", args);
+}
+
+/** 离线校验 DSH 存储（官方会话日志校验器 + 工作区不变量 + 重复检测）。 */
+export function dshImportVerify(args?: { all?: boolean }): Promise<DshImportVerifyReport> {
+  return call("dsh_import_verify", { all: args?.all ?? true });
+}
+
+/** 去重：`apply=false` 只出预览；`apply=true` 才真正清理（移入备份目录）。 */
+export function dshImportDedupe(args: { apply: boolean }): Promise<DshImportDedupeResult> {
+  if (demoModeEnabled) return Promise.reject(new Error(DEMO_UNAVAILABLE_MESSAGE));
+  return call("dsh_import_dedupe", args);
+}
+
+/** 清除本工具导入的全部会话/工作区/投影缓存（移入备份目录，可恢复）。 */
+export function dshImportPurge(): Promise<DshImportPurgeResult> {
+  if (demoModeEnabled) return Promise.reject(new Error(DEMO_UNAVAILABLE_MESSAGE));
+  return call("dsh_import_purge");
+}
+
+/** 按备份回滚某次导入。 */
+export function dshImportRollback(run: string): Promise<DshImportRollbackResult> {
+  if (demoModeEnabled) return Promise.reject(new Error(DEMO_UNAVAILABLE_MESSAGE));
+  return call("dsh_import_rollback", { run });
+}
+
+/** 可回滚的备份运行列表（新的在前）。 */
+export function dshImportRuns(): Promise<DshImportRunsResult> {
+  return call("dsh_import_runs");
 }
 
 /** 打开系统设置授权面板（桌面端专用；webui 模式由服务进程权限决定，无操作）。 */

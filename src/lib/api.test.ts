@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { getCreditExpiry, getStatus } from "./api";
+import { dshImportPlan, dshImportStatus, getCreditExpiry, getStatus } from "./api";
 
 /**
  * webui（浏览器）模式下的 HTTP 请求地址构造。
@@ -68,6 +68,21 @@ describe("webui httpCall URL 构造", () => {
     expect(url).toBe("/api/credits");
     expect(init.method).toBe("POST");
     expect(init.body).toBe(JSON.stringify({ accountId: "account-1" }));
+  });
+
+  it("DSH 导入接口走 /api/dsh-import 相对路径", async () => {
+    const fetchMock = stubFetch();
+
+    await dshImportStatus();
+    await dshImportPlan();
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const [statusUrl, statusInit] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(statusUrl).toBe("/api/dsh-import/status");
+    expect(statusInit.method).toBe("GET");
+    const [planUrl, planInit] = fetchMock.mock.calls[1] as unknown as [string, RequestInit];
+    expect(planUrl).toBe("/api/dsh-import/plan");
+    expect(planInit.method).toBe("POST");
   });
 
   it("服务不可达时错误文案带页面当前地址而非空地址", async () => {

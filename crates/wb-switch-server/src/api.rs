@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 
 use wb_switch_core::modules::{
     account, auth_file, checkin, codebuddy_cli, codebuddy_cn_ide, codebuddy_ide,
-    codebuddy_ide_session, codebuddy_ide_session_sync, config, credit_usage, credits,
+    codebuddy_ide_session, codebuddy_ide_session_sync, config, credit_usage, credits, dsh_import,
     export_import, jetbrains, limits, notifications, oauth, process, rate_limit_events,
     rate_limit_hook, refresh, rotate, session, session_groups, switch, token_stats, travel, update,
     variant::WbVariant, vscode_ext, vscode_session, vscode_session_sync,
@@ -205,6 +205,14 @@ pub fn router() -> Router {
         .route("/api/notifications", get(api_notifications))
         .route("/api/notifications/record", post(api_record_notification))
         .route("/api/notifications/clear", post(api_clear_notifications))
+        .route("/api/dsh-import/status", get(api_dsh_import_status))
+        .route("/api/dsh-import/runs", get(api_dsh_import_runs))
+        .route("/api/dsh-import/plan", post(api_dsh_import_plan))
+        .route("/api/dsh-import/sync", post(api_dsh_import_sync))
+        .route("/api/dsh-import/verify", post(api_dsh_import_verify))
+        .route("/api/dsh-import/dedupe", post(api_dsh_import_dedupe))
+        .route("/api/dsh-import/purge", post(api_dsh_import_purge))
+        .route("/api/dsh-import/rollback", post(api_dsh_import_rollback))
         .route("/api/travel/status", get(api_travel_status))
         .route(
             "/api/travel/config",
@@ -1659,6 +1667,122 @@ async fn static_handler(uri: Uri) -> Response {
         .header(header::CONTENT_TYPE, content_type(&served))
         .body(Body::from(data.data.into_owned()))
         .unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// DSH 导入（WorkBuddy 工作区/会话 → DeepSeek Harness）
+// ---------------------------------------------------------------------------
+
+/// GET /api/dsh-import/status —— 概览（WorkBuddy / DSH / 映射表 + DSH 运行状态）。
+async fn api_dsh_import_status() -> Response {
+    match tokio::task::spawn_blocking(dsh_import::status).await {
+        Ok(Ok(value)) => json_ok(value),
+        Ok(Err(error)) => json_err(error, StatusCode::BAD_REQUEST),
+        Err(error) => json_err(
+            format!("查询 DSH 导入状态失败: {error}"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    }
+}
+
+/// GET /api/dsh-import/runs —— 可回滚的备份运行列表（新的在前）。
+async fn api_dsh_import_runs() -> Response {
+    match tokio::task::spawn_blocking(dsh_import::runs).await {
+        Ok(Ok(value)) => json_ok(value),
+        Ok(Err(error)) => json_err(error, StatusCode::BAD_REQUEST),
+        Err(error) => json_err(
+            format!("读取 DSH 导入备份记录失败: {error}"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    }
+}
+
+/// POST /api/dsh-import/plan —— 只读导入计划。
+async fn api_dsh_import_plan(Json(body): Json<Value>) -> Response {
+    let only = body
+        .get("only")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    match tokio::task::spawn_blocking(move || dsh_import::plan(only.as_deref())).await {
+        Ok(Ok(value)) => json_ok(value),
+        Ok(Err(error)) => json_err(error, StatusCode::BAD_REQUEST),
+        Err(error) => json_err(
+            format!("生成 DSH 导入计划失败: {error}"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    }
+}
+
+/// POST /api/dsh-import/sync —— 执行导入（`apply` 缺省 false 只预演）。
+async fn api_dsh_import_sync(Json(body): Json<Value>) -> Response {
+    let apply = body.get("apply").and_then(Value::as_bool).unwrap_or(false);
+    let only = body
+        .get("only")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    match tokio::task::spawn_blocking(move || dsh_import::sync(apply, only.as_deref())).await {
+        Ok(Ok(value)) => json_ok(value),
+        Ok(Err(error)) => json_err(error, StatusCode::BAD_REQUEST),
+        Err(error) => json_err(
+            format!("执行 DSH 导入失败: {error}"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    }
+}
+
+/// POST /api/dsh-import/verify —— 离线校验（默认校验全部会话）。
+async fn api_dsh_import_verify(Json(body): Json<Value>) -> Response {
+    let all = body.get("all").and_then(Value::as_bool).unwrap_or(true);
+    match tokio::task::spawn_blocking(move || dsh_import::verify(all)).await {
+        Ok(Ok(value)) => json_ok(value),
+        Ok(Err(error)) => json_err(error, StatusCode::BAD_REQUEST),
+        Err(error) => json_err(
+            format!("校验 DSH 存储失败: {error}"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    }
+}
+
+/// POST /api/dsh-import/dedupe —— 去重（`apply` 缺省 false 只出预览）。
+async fn api_dsh_import_dedupe(Json(body): Json<Value>) -> Response {
+    let apply = body.get("apply").and_then(Value::as_bool).unwrap_or(false);
+    match tokio::task::spawn_blocking(move || dsh_import::dedupe(apply)).await {
+        Ok(Ok(value)) => json_ok(value),
+        Ok(Err(error)) => json_err(error, StatusCode::BAD_REQUEST),
+        Err(error) => json_err(
+            format!("DSH 去重操作失败: {error}"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    }
+}
+
+/// POST /api/dsh-import/purge —— 清除本工具导入的全部内容（移入备份目录）。
+async fn api_dsh_import_purge() -> Response {
+    match tokio::task::spawn_blocking(dsh_import::purge).await {
+        Ok(Ok(value)) => json_ok(value),
+        Ok(Err(error)) => json_err(error, StatusCode::BAD_REQUEST),
+        Err(error) => json_err(
+            format!("清除 DSH 导入内容失败: {error}"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    }
+}
+
+/// POST /api/dsh-import/rollback —— 按备份回滚某次导入。
+async fn api_dsh_import_rollback(Json(body): Json<Value>) -> Response {
+    let run = body
+        .get("run")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    match tokio::task::spawn_blocking(move || dsh_import::rollback(&run)).await {
+        Ok(Ok(value)) => json_ok(value),
+        Ok(Err(error)) => json_err(error, StatusCode::BAD_REQUEST),
+        Err(error) => json_err(
+            format!("回滚 DSH 导入失败: {error}"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------

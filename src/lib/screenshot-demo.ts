@@ -1,7 +1,7 @@
 import type {
   AccountMeta, AppStatus, AutoRotateConfig, CheckinConfig, CheckinLog,
   CodeBuddyCliStatus, CodeBuddyCliSwitchResult, CodeBuddyCnIdeStatus, CreditExpiry, CreditOfficialUsageModel, CreditStatistics,
-  DisplayField,
+  DisplayField, DshImportPlan, DshImportRunsResult, DshImportStatus, DshImportVerifyReport,
   GithubConfig, RateLimitHookStatus, RateLimitsPayload, RotateLog, RotateStatus, TokenStatistics, TokenStatsGroup, TokenStatsRequestRow, TokenStatsSource, TokenStatsTotals,
   Session, SessionLinkPreviewGroup, SessionLinksPreview, SessionSyncVerdict, SessionGroupClient, SessionGroupSummary, SessionGroupDetail, SessionGroupList, SessionGroupPairPreview, SessionMemberVersionStatus, TravelConfig, TravelStatus, VscodeExtStatus, VscodeSessionList,
 } from "./types";
@@ -776,6 +776,79 @@ function buildDemoSessionGroups(
 }
 
 /** Read-only demo response provider. It never reads or mutates real user data. */
+/** DSH 导入演示数据（只读；前端演示模式下页面仍可完整渲染）。 */
+function demoDshImportStatus(): DshImportStatus {
+  return {
+    wb: { home: "/demo/.workbuddy", liveSessions: 64, jsonlFiles: 78 },
+    dsh: {
+      home: "/demo/dsh-home",
+      workspaces: [
+        { path: "D:\\DS_Workspace\\排忧解难", title: "排忧解难", sessions: 12 },
+        { path: "D:\\WB_WorkSpace\\疑难解答", title: "疑难解答[workbuddy]", sessions: 16 },
+        { path: "D:\\WB_WorkSpace\\软筑", title: "软筑[workbuddy]", sessions: 7 },
+      ],
+      registeredSessions: 35,
+      diskSessions: 36,
+      orphans: ["session-cb5d15de-75d1-415a-a120-68126ab9d365"],
+      emptyProjectDirs: ["--D-WB_WorkSpace-2026-12-01-12-16-13--"],
+    },
+    links: { stateDir: "/demo/.wb-switch/dsh_import", count: 29, updatedAt: "2026-12-15T11:48:59.717Z" },
+    dshExe: "/demo/DeepSeekHarness/DeepSeek Harness.exe",
+    dshRunning: false,
+  };
+}
+
+function demoDshImportPlan(): DshImportPlan {
+  const cwd = "D:\\WB_WorkSpace\\疑难解答";
+  const projectKey = "--D-WB_WorkSpace-~7591~96BE~89E3~7B54--";
+  const base = { cwd, projectKey, wsName: "疑难解答", wsTitle: "疑难解答[workbuddy]" };
+  return {
+    generatedAt: "2026-12-15T12:00:00.000Z",
+    totals: {
+      wbLive: 64,
+      create: 2,
+      append: 1,
+      skip: 61,
+      newWorkspaces: 0,
+      reusedWorkspaces: 1,
+      aliasLinked: 29,
+      skipReasons: { "up-to-date": 24, alias: 28, "active-working": 2, "cwd-missing": 2, "empty-source": 2, "dsh-modified": 2, "alias-stale": 1 },
+    },
+    actions: [
+      { ...base, wbId: "demo-dsh-1", dshId: "session-demo-1", title: "磁盘清理", turnsTotal: 49, bytes: 6246752, updatedAt: 1796187670588, op: "create", turnsToSync: 49 },
+      { ...base, wbId: "demo-dsh-2", dshId: "session-demo-2", title: "office办公", turnsTotal: 33, bytes: 8405899, updatedAt: 1796093419890, op: "create", turnsToSync: 33 },
+      { ...base, wbId: "demo-dsh-3", dshId: "session-demo-3", title: "RustDesk", turnsTotal: 84, bytes: 8123456, updatedAt: 1796187670588, op: "append", turnsToSync: 1, titleChanged: false },
+      { ...base, wbId: "demo-dsh-4", dshId: "session-demo-4", title: "标注", turnsTotal: 43, bytes: 3123456, updatedAt: 1796100000000, op: "skip", reason: "up-to-date" },
+      { ...base, wbId: "demo-dsh-5", dshId: "session-demo-5", title: "ensp_pro", turnsTotal: 13, bytes: 1123456, updatedAt: 1796100000000, op: "skip", reason: "alias", aliasOf: "a1c7d914-a2bc-4b8f-8f3c-6b1e2d3c4a5b" },
+      { ...base, wbId: "demo-dsh-6", dshId: "session-demo-6", title: "正在进行的对话", turnsTotal: 5, bytes: 64512, updatedAt: 1796200000000, op: "skip", reason: "active-working" },
+      { wbId: "demo-dsh-7", dshId: "session-demo-7", rawCwd: "C:/Users/Recall/WorkBuddy/毕设", title: "ssm_xyzpxt", op: "skip", reason: "cwd-missing" },
+    ],
+    workspacePlan: [
+      { cwd, projectKey, existingId: "ws-demo-1", wsName: "疑难解答", title: "疑难解答[workbuddy]", sessions: ["session-demo-1", "session-demo-2", "session-demo-3"] },
+    ],
+  };
+}
+
+function demoDshImportVerify(): DshImportVerifyReport {
+  return {
+    ok: true,
+    errors: [],
+    warnings: [],
+    checked: [{ sid: "session-demo-1", cwd: "D:\\WB_WorkSpace\\疑难解答", events: 4200, images: 3, registered: true, frames: 1800, title: "磁盘清理" }],
+    duplicates: [],
+    emptyProjectDirs: [],
+  };
+}
+
+function demoDshImportRuns(): DshImportRunsResult {
+  return {
+    runs: [
+      { runId: "20261215-162940", createdAt: "2026-12-15T08:29:40.120Z", createdDirs: 44, appended: 0, kind: "sync" },
+      { runId: "20261215-154903", createdAt: "2026-12-15T07:49:03.000Z", createdDirs: 2, appended: 0, kind: "sync" },
+    ],
+  };
+}
+
 export function screenshotDemoResponse(command: string, args?: Record<string, unknown>): unknown {
   const demoAccounts = hydratedAccounts();
   const appStatus: AppStatus = { running: true, authFile: "/demo/workbuddy/auth.json", current: { uid: demoAccounts[0].uid, nickname: demoAccounts[0].nickname, email: demoAccounts[0].email }, appPath: "/demo/WorkBuddy.app", version: "0.1.24" };
@@ -974,6 +1047,10 @@ export function screenshotDemoResponse(command: string, args?: Record<string, un
     case "get_rotate_logs": return { logs: rotateLogs() };
     case "get_github_config": return githubConfig;
     case "check_update": return { ok: true, current: "0.1.24", latest: "0.1.25", latestTag: "v0.1.25", hasUpdate: true, releaseName: "更新提示演示", releaseUrl: "https://github.com/changexbc/workbuddy-switch/releases/tag/v0.1.25" };
+    case "dsh_import_status": return demoDshImportStatus();
+    case "dsh_import_plan": return demoDshImportPlan();
+    case "dsh_import_verify": return demoDshImportVerify();
+    case "dsh_import_runs": return demoDshImportRuns();
     case "get_launch_at_login_enabled": return true;
     case "switch_progress": return { running: false, progress: null };
     default: throw new Error(`演示模式缺少只读数据: ${command}`);

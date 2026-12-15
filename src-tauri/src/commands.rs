@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use tauri::Emitter;
 use wb_switch_core::modules::{
     account, auth_file, checkin, codebuddy_cli, codebuddy_cn_ide, codebuddy_ide,
-    codebuddy_ide_session, codebuddy_ide_session_sync, credit_usage, credits, error_log,
+    codebuddy_ide_session, codebuddy_ide_session_sync, credit_usage, credits, dsh_import, error_log,
     export_import, jetbrains, limits, notifications, oauth, process, rate_limit_events,
     rate_limit_hook, refresh, rotate, session, session_groups, switch, token_stats, travel, update,
     variant::WbVariant, vscode_ext, vscode_session, vscode_session_sync,
@@ -1476,4 +1476,79 @@ pub async fn list_notifications() -> Result<Value, String> {
 #[tauri::command]
 pub async fn clear_notifications() -> Result<(), String> {
     notifications::clear()
+}
+
+// ---------------------------------------------------------------------------
+// DSH 导入（WorkBuddy 工作区/会话 → DeepSeek Harness）
+// ---------------------------------------------------------------------------
+//
+// 具体导入/校验/去重逻辑在 `tools/wb-dsh-sync`（Node CLI）；这里只做宿主适配。
+// 所有命令都放入 blocking 线程：定位 Node、解析大量 JSONL、调用 DSH 校验器都可能是
+// 秒级耗时，不能阻塞 Tauri 主线程。
+
+/// 概览：WorkBuddy / DSH / 映射表现状 + DSH 是否正在运行。
+#[tauri::command]
+pub async fn dsh_import_status() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(dsh_import::status)
+        .await
+        .map_err(|error| format!("查询 DSH 导入状态失败: {error}"))?
+}
+
+/// 只读导入计划（create/append/skip 与工作区计划）。
+#[tauri::command]
+pub async fn dsh_import_plan(only: Option<String>) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || dsh_import::plan(only.as_deref()))
+        .await
+        .map_err(|error| format!("生成 DSH 导入计划失败: {error}"))?
+}
+
+/// 执行导入；`apply` 缺省 false（只预演）。
+#[tauri::command]
+pub async fn dsh_import_sync(apply: Option<bool>, only: Option<String>) -> Result<Value, String> {
+    let apply = apply.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || dsh_import::sync(apply, only.as_deref()))
+        .await
+        .map_err(|error| format!("执行 DSH 导入失败: {error}"))?
+}
+
+/// 离线校验 DSH 存储（官方 validateSessionLog + 工作区不变量 + 重复检测）。
+#[tauri::command]
+pub async fn dsh_import_verify(all: Option<bool>) -> Result<Value, String> {
+    let all = all.unwrap_or(true);
+    tauri::async_runtime::spawn_blocking(move || dsh_import::verify(all))
+        .await
+        .map_err(|error| format!("校验 DSH 存储失败: {error}"))?
+}
+
+/// 去重：`apply` 缺省 false 只出预览。
+#[tauri::command]
+pub async fn dsh_import_dedupe(apply: Option<bool>) -> Result<Value, String> {
+    let apply = apply.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || dsh_import::dedupe(apply))
+        .await
+        .map_err(|error| format!("DSH 去重操作失败: {error}"))?
+}
+
+/// 清除本工具导入的全部会话/工作区（移入备份目录，可恢复）。
+#[tauri::command]
+pub async fn dsh_import_purge() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(dsh_import::purge)
+        .await
+        .map_err(|error| format!("清除 DSH 导入内容失败: {error}"))?
+}
+
+/// 按备份回滚某次导入。
+#[tauri::command]
+pub async fn dsh_import_rollback(run: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || dsh_import::rollback(&run))
+        .await
+        .map_err(|error| format!("回滚 DSH 导入失败: {error}"))?
+}
+
+/// 可回滚的备份运行列表（新的在前）。
+#[tauri::command]
+pub async fn dsh_import_runs() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(dsh_import::runs)
+        .await
+        .map_err(|error| format!("读取 DSH 导入备份记录失败: {error}"))?
 }

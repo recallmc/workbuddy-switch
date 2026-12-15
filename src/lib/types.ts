@@ -1051,3 +1051,164 @@ export interface VscodeSessionList {
    */
   dataRoot?: string | null;
 }
+
+// ---------------------------------------------------------------------------
+// DSH 导入（WorkBuddy 工作区/会话 → DeepSeek Harness）
+// ---------------------------------------------------------------------------
+
+export interface DshImportWorkspaceStatus {
+  path: string;
+  title: string;
+  sessions: number;
+}
+
+export interface DshImportStatus {
+  wb: { home: string; liveSessions: number; jsonlFiles: number };
+  dsh: {
+    home: string;
+    workspaces: DshImportWorkspaceStatus[];
+    registeredSessions: number;
+    diskSessions: number;
+    orphans: string[];
+    emptyProjectDirs: string[];
+  };
+  links: { stateDir: string; count: number; updatedAt: string | null };
+  dshExe: string | null;
+  /** 宿主补充：DSH 是否正在运行（写入类操作前需要完全退出）。 */
+  dshRunning?: boolean;
+}
+
+export type DshImportActionOp = "create" | "append" | "skip";
+
+export interface DshImportAction {
+  wbId: string;
+  dshId: string;
+  rawCwd?: string;
+  status?: string;
+  cwd?: string;
+  projectKey?: string;
+  wsName?: string;
+  wsTitle?: string;
+  title?: string;
+  turnsTotal?: number;
+  bytes?: number;
+  updatedAt?: number;
+  notes?: string[];
+  op: DshImportActionOp;
+  reason?: string;
+  aliasOf?: string;
+  dshSessionId?: string;
+  dshPath?: string | null;
+  turnsToSync?: number;
+  titleChanged?: boolean;
+  error?: string;
+}
+
+export interface DshImportTotals {
+  wbLive: number;
+  create: number;
+  append: number;
+  skip: number;
+  newWorkspaces: number;
+  reusedWorkspaces: number;
+  aliasLinked: number;
+  skipReasons: Record<string, number>;
+}
+
+export interface DshImportWorkspacePlan {
+  cwd: string;
+  projectKey: string;
+  existingId: string | null;
+  wsName: string;
+  title: string;
+  sessions: string[];
+}
+
+export interface DshImportPlan {
+  generatedAt: string;
+  totals: DshImportTotals;
+  actions: DshImportAction[];
+  workspacePlan: DshImportWorkspacePlan[];
+  aliasesOf?: Record<string, string[]>;
+  canonicalOf?: Record<string, string>;
+}
+
+export interface DshImportSyncResult {
+  runId: string;
+  backupRoot: string;
+  ok: number;
+  failed: { wbId?: string; op?: string; error: string }[];
+  warnings: string[];
+  aliasCount: number;
+}
+
+export interface DshImportVerifyChecked {
+  sid: string;
+  cwd: string;
+  events: number;
+  images: number;
+  registered: boolean;
+  frames: number;
+  title?: string | null;
+}
+
+export interface DshImportVerifyDuplicate {
+  cwd: string;
+  canonical: string;
+  duplicates: string[];
+  turns: number[];
+}
+
+export interface DshImportVerifyReport {
+  ok: boolean;
+  errors: string[];
+  warnings: string[];
+  checked: DshImportVerifyChecked[];
+  duplicates?: DshImportVerifyDuplicate[];
+  emptyProjectDirs?: string[];
+}
+
+export interface DshImportDedupeGroup {
+  cwd: string;
+  keep: string;
+  keepTurns: number;
+  remove: { id: string; turns: number }[];
+}
+
+export interface DshImportDedupeResult {
+  groups: DshImportDedupeGroup[];
+  totalRemove: number;
+  applied: boolean;
+  runId?: string | null;
+  backupRoot?: string;
+  removedCount?: number;
+}
+
+export interface DshImportPurgeResult {
+  runId: string;
+  backupRoot: string;
+  sessions: unknown[];
+  projcache: unknown[];
+  workspacesRemoved: { wsId: string; path: string; title: string }[];
+  workspacesTouched: string[];
+  emptyProjectDirsRemoved: string[];
+}
+
+export interface DshImportRollbackResult {
+  runId: string;
+  restoredAppends: number;
+  removedCreated: number;
+  workspaceRestored: boolean;
+}
+
+export interface DshImportBackupRun {
+  runId: string;
+  createdAt: string;
+  createdDirs: number;
+  appended: number;
+  kind: string;
+}
+
+export interface DshImportRunsResult {
+  runs: DshImportBackupRun[];
+}
