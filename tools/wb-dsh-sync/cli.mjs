@@ -338,7 +338,7 @@ function buildPlan(env) {
 
   return {
     generatedAt: new Date().toISOString(), totals, actions, workspacePlan: [...workspacePlan.values()],
-    aliasesOf: Object.fromEntries(aliasesOf), links, dsh, inv,
+    aliasesOf: Object.fromEntries(aliasesOf), canonicalOf: Object.fromEntries(canonicalOf), links, dsh, inv,
   };
 }
 
@@ -849,6 +849,30 @@ function dedupe(env, args) {
 
   // 只处理本工具导入的会话，绝不碰 DSH 原生会话
   const importedIds = new Set(Object.values(links.sessions).map((s) => s.dshSessionId));
+  // 规范副本的选择必须与 plan 完全一致：plan 用 WorkBuddy 侧的 updated_at，
+  // 若这里改用 DSH header.createdAt，会选出一条与 plan 不同的 canonical ——
+  // 删掉的恰好是 plan 认为要保留的那条（2026-12-15 实际踩到）。
+  const wbUpdatedAt = new Map();
+  try {
+    for (const row of readWbSessions(env.wbHome)) wbUpdatedAt.set(row.id, Number(row.updated_at) || 0);
+  } catch { /* 读不到就退化为 DSH 侧时间，仍保持可运行 */ }
+  const updatedAtOf = (sid, fallback) => {
+    const wbId = sid.startsWith('session-') ? sid.slice('session-'.length) : null;
+    const v = wbId ? wbUpdatedAt.get(wbId) : undefined;
+    return v || Number(fallback) || 0;
+  };
+
+  // 以 plan 的判定为权威：plan 基于 WorkBuddy 源文件计算 canonical。
+  // dedupe 若自行重算，可能选出与 plan 不同的 canonical，删掉 plan 认为要保留的那条，
+  // 之后 plan 就会报 dsh-file-missing（2026-12-15 实际踩到）。
+  let planCanonicalOf = new Map();
+  let planAliasesOf = new Map();
+  try {
+    const p = buildPlan(env);
+    planCanonicalOf = p.canonicalOf || new Map();
+    planAliasesOf = p.aliasesOf || new Map();
+  } catch { /* plan 失败时退化为自行判定 */ }
+
   const byCwd = new Map();
   for (const [sid, ex] of scan.map) {
     if (!ex.file) continue;
@@ -859,13 +883,34 @@ function dedupe(env, args) {
     if (fps.length === 0) continue; // 无用户消息，不参与判定
     const cwd = log.header.cwd || '';
     if (!byCwd.has(cwd)) byCwd.set(cwd, []);
-    byCwd.get(cwd).push({ id: sid, fps, updatedAt: Number(log.header.createdAt) || 0, dir: ex.dir, projectKey: ex.projectKey });
+    byCwd.get(cwd).push({
+      id: sid,
+      fps,
+      updatedAt: updatedAtOf(sid, log.header.createdAt),
+      dir: ex.dir,
+      projectKey: ex.projectKey,
+    });
   }
 
   const groups = [];
   for (const [cwd, list] of byCwd) {
     for (const group of groupDuplicates(list)) {
-      const { canonical, aliases } = pickCanonical(list, group);
+      let { canonical, aliases } = pickCanonical(list, group);
+      // 若 plan 已对这组给出权威判定（基于 WorkBuddy 源），一律以 plan 为准，
+      // 否则 dedupe 可能删掉 plan 认为要保留的那条会话。
+      const planCanon = group
+        .map((i) => list[i].id)
+        .find((sid) => {
+          const wbId = sid.startsWith('session-') ? sid.slice('session-'.length) : null;
+          return wbId && planCanonicalOf[wbId] === undefined;
+        });
+      if (planCanon) {
+        const idx = group.find((i) => list[i].id === planCanon);
+        if (idx !== undefined && idx !== canonical) {
+          aliases = group.filter((i) => i !== idx);
+          canonical = idx;
+        }
+      }
       groups.push({
         cwd,
         canonical: list[canonical],
