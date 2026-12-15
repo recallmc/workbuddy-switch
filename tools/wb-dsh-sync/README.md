@@ -83,7 +83,7 @@ node tools/wb-dsh-sync/cli.mjs link-sync --apply --only=<wbId前缀> --direction
   用户图片复制回 `~/.workbuddy/blobs` 并写 `image_blob_ref`）再追加到对应会话文件，更新会话 `updated_at`
   并推进基线。分歧/缺失/未知一律跳过并在结果里报告。
 - **运行门禁**：写入要求 DSH 完全退出；存在反向同步目标时还要求 WorkBuddy 完全退出（两者写入前都会校验）。
-- **活跃会话**：WorkBuddy 仍在生成 / 近期修改的会话只提示「有新内容」，不会自动同步（避免把半截轮次写进 DSH）；空闲后再执行同步即可。
+- **活跃会话**：关联同步只写入「已落定」的轮次；WorkBuddy 仍在生成的末尾轮次会保留到下次同步（基线停在它的起点），不会把半截内容写进 DSH。普通批量导入计划仍会跳过活跃会话。
 - **备份**：每次 `link-sync` 在 `~/.wb-switch/dsh_import/backups/<runId>/` 保留 `links.json`、
   `reverse/<wbId>.jsonl`、`workbuddy.db*` 与 `link-sync-manifest.json`，可手工恢复；正向部分仍可由 `rollback` 回滚。
 - **建立关联**：`link --apply` 为 `session-<wbId>` 的 DSH 会话按「用户提问公共前缀」补齐/修复基线

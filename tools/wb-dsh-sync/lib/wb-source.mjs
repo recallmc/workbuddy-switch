@@ -175,4 +175,54 @@ export function parseSessionBytes(buf) {
   };
 }
 
+/**
+ * 轮次是否已「落定」（不会再被 WorkBuddy 追加内容）：
+ *  - 末项是 assistant 消息且 status=completed（最终答复），或 status=incomplete + skipRun/Interrupted by user（用户中断）；
+ *  - 整轮只有一条 <cb_summary> 上下文压缩摘要（providerData.isCompactInternal 或正文前缀）——它不会再有回答；
+ *  - 其余情况（末项停在 reasoning / function_call / function_call_result，或只有提问还没有任何回复）都视为仍在生成。
+ */
+export function isCompactSummaryTurn(turn) {
+  const pd = turn?.user?.providerData;
+  if (pd && (pd.isCompactInternal === true || pd.isCompacted === true)) return true;
+  const blocks = turn?.user?.content;
+  if (!Array.isArray(blocks)) return false;
+  const text = blocks
+    .map((b) => (b && typeof b.text === 'string' ? b.text : ''))
+    .join('\n')
+    .trimStart();
+  return text.startsWith('<cb_summary>');
+}
+
+export function isTurnSettled(turn) {
+  const items = turn?.items || [];
+  if (items.length === 0) return isCompactSummaryTurn(turn);
+  const last = items[items.length - 1];
+  if (!last || last.kind !== 'assistant') return false;
+  const raw = last.raw || {};
+  if (raw.status === 'completed') return true;
+  if (raw.providerData && raw.providerData.skipRun === true) return true;
+  const blocks = Array.isArray(raw.content) ? raw.content : [];
+  const text = blocks.map((b) => (b && typeof b.text === 'string' ? b.text : '')).join('\n');
+  return /Interrupted by user/i.test(text);
+}
+
+/**
+ * 只取增量里「已落定」的前缀轮次：末尾仍在生成的轮次不参与同步，
+ * 基线偏移也只推进到落定轮次的结尾（下一轮从待生成轮次的起点继续）。
+ * excludeLastTurn=true 用于 WorkBuddy 会话 status=working（正在生成）：即使最后一轮
+ * 在快照里看起来有 completed 答复，也可能是中间步骤（随后还要写 function_call），一律留到下次。
+ */
+export function settledTurnsPrefix(parsed, opts = {}) {
+  const turns = parsed?.turns || [];
+  let count = turns.length;
+  if (opts.excludeLastTurn && count > 0) count -= 1;
+  while (count > 0 && !isTurnSettled(turns[count - 1])) count -= 1;
+  const settled = turns.slice(0, count);
+  return {
+    turns: settled,
+    pendingTurns: turns.length - count,
+    endOffset: settled.length > 0 ? settled[settled.length - 1].endOffset : 0,
+  };
+}
+
 export { sha256 };

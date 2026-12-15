@@ -21,7 +21,7 @@ import { execFileSync } from 'node:child_process';
 
 import { dshPaths, readDshLog, sha256 } from './dsh-store.mjs';
 import { loadLinks } from './links.mjs';
-import { parseSessionBytes, readWbSessions, buildJsonlIndex } from './wb-source.mjs';
+import { parseSessionBytes, readWbSessions, buildJsonlIndex, settledTurnsPrefix } from './wb-source.mjs';
 import { normalizeTitle, pickRawTitle } from './convert.mjs';
 import { normalizeText } from './fingerprint.mjs';
 import { extractDshTurns, isRealUserMessage } from './reverse.mjs';
@@ -203,6 +203,7 @@ export function buildLinkStatus(env, opts = {}) {
       size: null,
       turns: baseTurns,
       newTurns: 0,
+      pendingTurns: 0,
       updatedAt: row ? Number(row.updated_at) || null : null,
       rewritten: false,
       active: false,
@@ -222,10 +223,13 @@ export function buildLinkStatus(env, opts = {}) {
 
     // ---- WorkBuddy 侧：校验基线前缀 + 统计新增轮次 ----
     const info = index.get(wbId);
-    if (info && activeWindowMs > 0) {
-      const activeWorking = row?.status === 'working';
-      const lastTouch = Math.max(info.mtimeMs || 0, Number(row?.updated_at) || 0);
-      wb.active = activeWorking || nowMs - lastTouch < activeWindowMs;
+    const wbWorking = row?.status === 'working';
+    if (info) {
+      if (wbWorking) wb.active = true;
+      else if (activeWindowMs > 0) {
+        const lastTouch = Math.max(info.mtimeMs || 0, Number(row?.updated_at) || 0);
+        wb.active = nowMs - lastTouch < activeWindowMs;
+      }
     }
     if (!info || !fs.existsSync(info.path)) {
       wbError = 'WorkBuddy 会话文件不存在';
@@ -245,9 +249,13 @@ export function buildLinkStatus(env, opts = {}) {
           } else {
             const delta = buf.subarray(baseOffset);
             const parsed = parseSessionBytes(delta);
-            wb.newTurns = parsed.turns.length;
-            if (baseTurns !== null) wb.turns = baseTurns + parsed.turns.length;
-            if (parsed.turns.length === 0 && delta.length > 0) {
+            // 只统计已落定的轮次：会话正在生成时，末尾未完成的轮次留到下次同步，
+            // 避免把半截回复写进 DSH（同时让活跃会话也能安全地手动同步已完成轮次）。
+            const prefix = settledTurnsPrefix(parsed, { excludeLastTurn: wbWorking });
+            wb.newTurns = prefix.turns.length;
+            wb.pendingTurns = prefix.pendingTurns;
+            if (baseTurns !== null) wb.turns = baseTurns + prefix.turns.length;
+            if (prefix.turns.length === 0 && prefix.pendingTurns === 0 && delta.length > 0) {
               wbError = parsed.truncatedTail > 0
                 ? 'WorkBuddy 侧有未完成的写入'
                 : 'WorkBuddy 侧新增内容无法识别';
@@ -325,14 +333,13 @@ export function buildLinkStatus(env, opts = {}) {
       statusText = `双方都有新增内容（WorkBuddy +${wb.newTurns} 轮，DSH +${dsh.newTurns} 轮）`;
     } else if (wb.newTurns > 0) {
       status = 'workbuddy-ahead';
-      if (wb.active) {
-        // 与导入计划一致：会话仍在写入/近期活跃时不同步，避免把半截轮次写进 DSH。
-        direction = 'none';
-        statusText = `WorkBuddy 新增 ${wb.newTurns} 轮（会话仍在使用中，空闲后可同步）`;
-      } else {
-        direction = 'to-dsh';
-        statusText = `WorkBuddy 新增 ${wb.newTurns} 轮，可同步到 DSH`;
-      }
+      direction = 'to-dsh';
+      const pendingNote = wb.pendingTurns > 0 ? `（另有 ${wb.pendingTurns} 轮正在生成，完成后可同步）` : '';
+      statusText = `WorkBuddy 新增 ${wb.newTurns} 轮，可同步到 DSH${pendingNote}`;
+    } else if (wb.pendingTurns > 0) {
+      status = 'workbuddy-ahead';
+      direction = 'none';
+      statusText = `WorkBuddy 正在生成新内容（${wb.pendingTurns} 轮尚未完成），完成后可同步`;
     } else if (dsh.newTurns > 0) {
       status = 'dsh-ahead';
       direction = 'to-wb';

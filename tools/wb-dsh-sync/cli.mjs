@@ -13,7 +13,7 @@ import {
   projectKey, sessionDir, sessionLogFile, findSessionFiles,
   readDshLog, encodeDshLog, encodeEventsAppend, attachmentExists, ensureAttachment, sha256,
 } from './lib/dsh-store.mjs';
-import { readWbSessions, readWbWorkspaceNames, buildJsonlIndex, parseSessionBytes } from './lib/wb-source.mjs';
+import { readWbSessions, readWbWorkspaceNames, buildJsonlIndex, parseSessionBytes, settledTurnsPrefix } from './lib/wb-source.mjs';
 import { convertTurns, withEndSeed, normalizeTitle, pickRawTitle } from './lib/convert.mjs';
 import { makeImageResolver } from './lib/images.mjs';
 import { statePaths, loadLinks, saveLinks, appendRunLog, newRunId } from './lib/links.mjs';
@@ -210,6 +210,8 @@ function buildPlan(env) {
     action.bytes = buf.length;
     action.updatedAt = Number(row.updated_at) || 0;
     if (parsed.truncatedTail > 0) action.notes = [`源文件末尾有 ${parsed.truncatedTail} 字节未写完的行，已忽略`];
+    // 只把「已落定」的轮次计入可同步内容（进行中的末尾轮次留给下次导入/同步）
+    const settled = settledTurnsPrefix(parsed, { excludeLastTurn: row.status === 'working' });
     candidates.push({
       action, info, row,
       digest: parsed.contentDigest,
@@ -217,6 +219,10 @@ function buildPlan(env) {
       turns: parsed.turns.length,
       completeEnd: parsed.completeEnd,
       prefixDigestNow: sha256(buf.subarray(0, parsed.completeEnd)),
+      settledTurns: settled.turns.length,
+      settledPending: settled.pendingTurns,
+      settledEndOffset: settled.endOffset,
+      settledDigestNow: sha256(buf.subarray(0, settled.endOffset)),
     });
   }
 
@@ -266,7 +272,10 @@ function buildPlan(env) {
     }
 
     if (!prev) {
-      if (c.turns === 0) { skip(action, 'no-turns'); continue; }
+      if (c.settledTurns === 0) {
+        skip(action, c.settledPending > 0 ? 'wb-generating' : 'no-turns', { pendingTurns: c.settledPending });
+        continue;
+      }
       // 防护：本会话未导入，但同组的某个副本已作为正式会话导入过。
       // 此时再新建会产生第二条记录 —— 必须跳过，交由 dedupe 清理重复项后再统一导入。
       const importedAlias = (aliasesOf.get(wbId) || []).find((id) => {
@@ -280,10 +289,12 @@ function buildPlan(env) {
       const ex = dsh.map.get(action.dshId);
       if (ex) { skip(action, 'id-exists-unlinked', { dshPath: ex.dir }); continue; }
       action.op = 'create';
-      action.turnsToSync = c.turns;
+      action.turnsToSync = c.settledTurns;
+      action.pendingTurns = c.settledPending;
       action.wbOffsetBefore = 0;
-      action.wbOffsetAfter = c.completeEnd;
-      action.wbDigestAfter = c.prefixDigestNow;
+      action.wbOffsetAfter = c.settledEndOffset;
+      action.wbDigestAfter = c.settledDigestNow;
+      if (c.settledPending > 0) action.notes = [`另有 ${c.settledPending} 轮正在生成，完成后再同步`];
       continue;
     }
 
@@ -308,15 +319,21 @@ function buildPlan(env) {
     const dparsed = parseSessionBytes(delta);
     if (dparsed.orphanItems > 0) { skip(action, 'source-mid-turn'); continue; }
 
-    const newTurns = dparsed.turns.length;
+    // 只同步已落定的轮次；WorkBuddy 仍在生成的末尾轮次不写入，基线停在它的起点，完成后再同步
+    const prefix = settledTurnsPrefix(dparsed, { excludeLastTurn: c.row?.status === 'working' });
+    const newTurns = prefix.turns.length;
     const titleChanged = env.titleSync && action.title && action.title !== prev.title;
-    if (newTurns === 0 && !titleChanged) { skip(action, 'up-to-date'); continue; }
+    if (newTurns === 0 && !titleChanged) {
+      skip(action, prefix.pendingTurns > 0 ? 'wb-generating' : 'up-to-date', { pendingTurns: prefix.pendingTurns });
+      continue;
+    }
 
     action.op = 'append';
     action.turnsToSync = newTurns;
+    action.pendingTurns = prefix.pendingTurns;
     action.titleChanged = !!titleChanged;
     action.wbOffsetBefore = prev.wbOffset;
-    action.wbOffsetAfter = prev.wbOffset + dparsed.completeEnd;
+    action.wbOffsetAfter = prev.wbOffset + prefix.endOffset;
     action.wbDigestAfter = sha256(buf.subarray(0, action.wbOffsetAfter));
     action.prevTurns = prev.turns;
     action.prevLastSeq = lastEv.seq;
@@ -374,7 +391,9 @@ function materialize(env, action, resolveImageWithMap) {
   };
 
   if (action.op === 'create') {
-    const parsed = parseSessionBytes(buf);
+    // 只转换计划确认过的已落定前缀（按计划时的边界切片，避免生成中的内容漂移）
+    const boundary = Number.isFinite(action.wbOffsetAfter) ? Math.min(action.wbOffsetAfter, buf.length) : buf.length;
+    const parsed = parseSessionBytes(buf.subarray(0, boundary));
     const conv = convertTurns({ turns: parsed.turns, startTurn: 0, startSeq: 0, startTime: 0, title: action.title, titleAfterFirst: true, resolveImage: resolve });
     const events = withEndSeed(conv.events, conv.nextSeq, conv.lastTime);
     const header = {
@@ -387,7 +406,8 @@ function materialize(env, action, resolveImageWithMap) {
   // append
   const existingBuf = fs.readFileSync(action.dshFile);
   const existing = readDshLog(existingBuf);
-  const delta = buf.subarray(action.wbOffsetBefore);
+  const boundary = Number.isFinite(action.wbOffsetAfter) ? Math.min(action.wbOffsetAfter, buf.length) : buf.length;
+  const delta = buf.subarray(action.wbOffsetBefore, boundary);
   const dparsed = parseSessionBytes(delta);
   const conv = convertTurns({
     turns: dparsed.turns, startTurn: action.prevTurns, startSeq: action.prevLastSeq + 1, startTime: action.prevLastTime,
@@ -1168,7 +1188,8 @@ function establishLinks(env, args) {
 
 function forwardSyncLinked(env, items) {
   if (!items.length) return { results: [], skipped: [], runId: null, backupRoot: null, warnings: [] };
-  const scoped = { ...env, only: items.map((item) => item.wbId) };
+  // 关联同步是用户显式操作：允许同步活跃会话里「已落定」的轮次（plan 内部只取落定前缀）
+  const scoped = { ...env, only: items.map((item) => item.wbId), allowActive: true };
   const plan = buildPlan(scoped);
   const results = [];
   const skipped = [];

@@ -6,7 +6,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { buildLinkStatus, analyzeDshDelta, wbUserTurnKeys, dshUserTurnKeys, commonPrefixCount } from '../lib/assoc.mjs';
-import { parseSessionBytes } from '../lib/wb-source.mjs';
+import { parseSessionBytes, settledTurnsPrefix, isTurnSettled } from '../lib/wb-source.mjs';
 import { convertTurns, withEndSeed } from '../lib/convert.mjs';
 import { encodeDshLog, sha256, projectKey } from '../lib/dsh-store.mjs';
 import { loadLinks, saveLinks } from '../lib/links.mjs';
@@ -80,12 +80,24 @@ function makeFixture(t) {
   return { root, env: { wbHome, dshHome, stateDir }, wbPath, dshPath, header, events, parsed, pk };
 }
 
-function appendWbTurn(wbPath, text = '新的提问') {
-  const lines = [
-    { id: `u-${Date.now()}`, timestamp: 5000, type: 'message', role: 'user', content: [{ type: 'input_text', text }] },
-    { id: `a-${Date.now()}`, timestamp: 5100, type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '新的回答' }] },
-  ];
+function appendWbLines(wbPath, lines) {
   fs.appendFileSync(wbPath, `${lines.map((l) => JSON.stringify(l)).join('\n')}\n`);
+}
+
+function appendWbTurn(wbPath, text = '新的提问') {
+  appendWbLines(wbPath, [
+    { id: `u-${Date.now()}`, timestamp: 5000, type: 'message', role: 'user', content: [{ type: 'input_text', text }] },
+    { id: `a-${Date.now()}`, timestamp: 5100, type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: '新的回答' }] },
+  ]);
+}
+
+/** 追加一个 WorkBuddy 仍在生成的轮次（已发出工具调用但结果未回来）。 */
+function appendWbInProgressTurn(wbPath, text = '生成中的提问') {
+  appendWbLines(wbPath, [
+    { id: `u-gen-${Date.now()}`, timestamp: 6000, type: 'message', role: 'user', content: [{ type: 'input_text', text }] },
+    { id: `r-gen-${Date.now()}`, timestamp: 6100, type: 'reasoning', content: [{ type: 'reasoning_text', text: '思考中' }] },
+    { id: `c-gen-${Date.now()}`, timestamp: 6200, type: 'function_call', callId: 'call-pending', name: 'Bash', arguments: '{"command":"echo hi"}' },
+  ]);
 }
 
 function appendDshTurn(fixture, text = 'DSH 新问题', reply = 'DSH 新回答') {
@@ -236,19 +248,82 @@ test('反向同步：DSH 新增轮次写回 WorkBuddy 并推进基线，状态�
   );
 });
 
-test('活跃中的 WorkBuddy 会话：报告有新内容但不自动同步', (t) => {
+test('会话 status=working（正在生成）：最后一轮暂不同步，落定后立即可同步', (t) => {
   const fixture = makeFixture(t);
   const db = new DatabaseSync(path.join(fixture.env.wbHome, 'workbuddy.db'));
   db.prepare("update sessions set status='working' where id=?").run(WB_ID);
   db.close();
   appendWbTurn(fixture.wbPath);
-  const status = buildLinkStatus(fixture.env, { skipRunning: true });
+  // working 状态下最后一轮可能正写到一半（如中间 assistant 消息已落盘、后续 tool call 未写），视为进行中
+  let status = buildLinkStatus(fixture.env, { skipRunning: true });
   assert.equal(status.links[0].status, 'workbuddy-ahead');
   assert.equal(status.links[0].direction, 'none');
   assert.equal(status.links[0].canSync, false);
-  assert.equal(status.totals.wbAhead, 1);
+  assert.equal(status.links[0].wb.newTurns, 0);
+  assert.equal(status.links[0].wb.pendingTurns, 1);
+  assert.match(status.links[0].statusText, /正在生成/);
   assert.equal(status.totals.syncable, 0);
-  assert.match(status.links[0].statusText, /仍在使用中|空闲后可同步/);
+
+  // 生成结束（status 不再是 working）后同一轮即可同步
+  const db2 = new DatabaseSync(path.join(fixture.env.wbHome, 'workbuddy.db'));
+  db2.prepare("update sessions set status='active' where id=?").run(WB_ID);
+  db2.close();
+  status = buildLinkStatus(fixture.env, { skipRunning: true });
+  assert.equal(status.links[0].status, 'workbuddy-ahead');
+  assert.equal(status.links[0].direction, 'to-dsh');
+  assert.equal(status.links[0].canSync, true);
+  assert.equal(status.links[0].wb.newTurns, 1);
+  assert.equal(status.totals.syncable, 1);
+});
+
+test('活跃会话仍有未完成尾轮时：已完成轮次照常可同步，尾轮留到下次', (t) => {
+  const fixture = makeFixture(t);
+  appendWbTurn(fixture.wbPath, '已完成的提问');
+  appendWbInProgressTurn(fixture.wbPath, '正在生成的提问');
+  const status = buildLinkStatus(fixture.env, { skipRunning: true, skipActive: true });
+  assert.equal(status.links[0].status, 'workbuddy-ahead');
+  assert.equal(status.links[0].direction, 'to-dsh');
+  assert.equal(status.links[0].canSync, true);
+  assert.equal(status.links[0].wb.newTurns, 1);
+  assert.equal(status.links[0].wb.pendingTurns, 1);
+  assert.equal(status.totals.syncable, 1);
+  assert.match(status.links[0].statusText, /另有 1 轮正在生成/);
+});
+
+test('settledTurnsPrefix：只取已落定前缀，边界停在未完成轮次起点', (t) => {
+  const fixture = makeFixture(t);
+  const baseLen = fs.statSync(fixture.wbPath).size;
+  appendWbTurn(fixture.wbPath, '完整提问');
+  const boundary1 = fs.statSync(fixture.wbPath).size;
+  appendWbInProgressTurn(fixture.wbPath, '未完成提问');
+  const buf = fs.readFileSync(fixture.wbPath);
+  const delta = buf.subarray(baseLen);
+  const parsed = parseSessionBytes(delta);
+  assert.equal(parsed.turns.length, 2);
+  const prefix = settledTurnsPrefix(parsed);
+  assert.equal(prefix.turns.length, 1);
+  assert.equal(prefix.pendingTurns, 1);
+  assert.equal(prefix.endOffset, boundary1 - baseLen);
+  assert.equal(isTurnSettled(parsed.turns[0]), true);
+  assert.equal(isTurnSettled(parsed.turns[1]), false);
+
+  // excludeLastTurn：DB 报告正在生成时，即使最后一轮结构完整也先不同步
+  const excl = settledTurnsPrefix(parsed, { excludeLastTurn: true });
+  assert.equal(excl.turns.length, 1);
+  assert.equal(excl.pendingTurns, 1);
+
+  // 压缩摘要（<cb_summary>）单条用户消息视为落定，不会卡住后续轮次
+  const summaryBuf = Buffer.from(`${JSON.stringify({
+    id: 'sum1', timestamp: 7000, type: 'message', role: 'user',
+    providerData: { isCompactInternal: true },
+    content: [{ type: 'input_text', text: '<cb_summary>\nSummary...' }],
+  })}\n${JSON.stringify({ id: 'u-after', timestamp: 8000, type: 'message', role: 'user', content: [{ type: 'input_text', text: '摘要后提问' }] })}\n`, 'utf8');
+  const sp = parseSessionBytes(summaryBuf);
+  const spPrefix = settledTurnsPrefix(sp);
+  assert.equal(spPrefix.turns.length, 1);
+  assert.equal(spPrefix.pendingTurns, 1);
+  assert.equal(isTurnSettled(sp.turns[0]), true);
+  assert.equal(isTurnSettled(sp.turns[1]), false);
 });
 
 test('反向同步：WorkBuddy 同时有新增（分歧）时拒绝写入', (t) => {

@@ -257,7 +257,20 @@ function LinkCard({
 }) {
   const badge = linkStateMeta(item.status);
   const actionable = item.direction === "to-dsh" || item.direction === "to-wb";
-  const actionLabel = item.direction === "to-dsh" ? "同步到 DSH" : "同步回 WorkBuddy";
+  const actionLabel = item.direction === "to-wb" ? "同步回 WorkBuddy" : "同步到 DSH";
+  const fallbackHint =
+    item.status === "latest"
+      ? "两边内容一致，无需同步"
+      : item.status === "workbuddy-ahead"
+        ? "WorkBuddy 正在生成新内容，完成后可同步"
+        : item.status === "dsh-ahead"
+          ? "DSH 当前没有可反向同步的新轮次"
+          : item.status === "diverge"
+            ? "双方内容有分歧，不会自动覆盖"
+            : "当前无法同步";
+  const buttonDisabled = syncDisabled || !actionable;
+  const buttonLabel = busy ? "同步中…" : actionable ? actionLabel : item.status === "latest" ? "已同步" : "同步";
+  const buttonTitle = busy ? "正在同步…" : actionable ? syncHint || actionLabel : fallbackHint;
   return (
     <Card className="min-w-0 gap-2 rounded-xl px-4 py-3.5 shadow-none">
       <div className="flex min-w-0 items-start justify-between gap-2">
@@ -311,28 +324,39 @@ function LinkCard({
         {item.statusText}
         {item.aliasCount > 0 ? ` · 另有 ${item.aliasCount} 个 WorkBuddy 副本` : ""}
       </p>
-      {actionable ? (
-        <div className="flex justify-end">
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        {actionable && (item.wb.pendingTurns ?? 0) > 0 ? (
+          <span className="text-[11px] text-muted-foreground">
+            另有 {item.wb.pendingTurns} 轮正在生成，稍后再同步
+          </span>
+        ) : null}
+        <span title={buttonTitle}>
           <DemoAction>
             <Button
               size="sm"
               variant="outline"
-              disabled={syncDisabled}
-              title={syncHint || actionLabel}
+              disabled={buttonDisabled}
+              title={buttonTitle}
               onClick={onSync}
             >
               {busy ? (
                 <Loader2 className="animate-spin" />
-              ) : item.direction === "to-dsh" ? (
-                <ArrowRight />
+              ) : actionable ? (
+                item.direction === "to-dsh" ? (
+                  <ArrowRight />
+                ) : (
+                  <ArrowLeft />
+                )
+              ) : item.status === "latest" ? (
+                <CircleCheck />
               ) : (
-                <ArrowLeft />
+                <ArrowLeftRight />
               )}
-              {busy ? "同步中…" : actionLabel}
+              {buttonLabel}
             </Button>
           </DemoAction>
-        </div>
-      ) : null}
+        </span>
+      </div>
     </Card>
   );
 }
@@ -1028,7 +1052,9 @@ export default function DshImportPage() {
                       : linkReverseBlocked
                         ? "请先完全退出 WorkBuddy（存在反向同步目标）"
                         : (linkTotals?.syncable ?? 0) === 0
-                          ? "没有需要同步的关联会话"
+                          ? (linkTotals?.wbAhead ?? 0) > 0
+                            ? "WorkBuddy 的新内容还在生成中，完成后再同步"
+                            : "没有需要同步的关联会话"
                           : `一键同步（待同步 ${linkTotals?.syncable ?? 0} 个）`
                   }
                   onClick={requestLinkSync}

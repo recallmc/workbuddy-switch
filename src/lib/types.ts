@@ -1226,6 +1226,8 @@ export interface DshLinkWbSide {
   size: number | null;
   turns: number | null;
   newTurns: number;
+  /** 末尾尚未生成完、暂不同步的轮次数（完成后再次同步即可）。 */
+  pendingTurns?: number;
   updatedAt: number | null;
   rewritten: boolean;
 }
