@@ -588,6 +588,17 @@ pub async fn switch_account(
     // 入参形状由 core 校验（缺 groupId / previewToken / mode 一律拒绝）；这里只做透传，
     // 不在命令层做业务判定。
     let sync_selections = session::parse_sync_selections(sync_selections.as_ref())?;
+    // 切换前刷新目标账号资料：官方头像/昵称是限时签名 URL，账号库里的副本过期后
+    // App 里就是「头像没了」。失败只记日志——资料接口不可用时仍要能换号。
+    if let Some(account) = account::find_account(&account_id) {
+        let _ = app.emit(
+            "switch-progress",
+            json!({ "message": "正在刷新账号资料…" }),
+        );
+        if let Err(error) = account::refresh_profile(&account).await {
+            eprintln!("[switch] profile refresh skipped: {error}");
+        }
+    }
     let progress: switch::ProgressFn = Box::new(move |message| {
         let _ = app.emit("switch-progress", json!({ "message": message }));
     });

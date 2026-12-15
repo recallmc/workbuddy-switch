@@ -33,6 +33,18 @@ const AI_DATA_ROOT: &str = ".workbuddy-ai";
 const CN_WINDOWS_IMAGES: [&str; 1] = ["WorkBuddy"];
 const AI_WINDOWS_IMAGES: [&str; 1] = ["WorkBuddyAI"];
 
+/// Windows **运行时进程**映像名（进程枚举 / 关闭 / 运行判定专用）。
+///
+/// WorkBuddy 5.13 起改为版本化布局：真实进程是
+/// `<安装目录>\versions\<版本>\WorkBuddy-app.exe`，顶层 `WorkBuddy.exe` 只是启动器 stub，
+/// 启动后即退出。只认 stub 会让「关闭 WorkBuddy」枚举不到任何进程而直接返回成功，
+/// 认证文件在 App 仍在运行时被写入 —— 表现为「提示切换成功，但账号没变」。
+///
+/// 这里只放宽**进程**匹配；exe 路径探测与启动仍用 [`CN_WINDOWS_IMAGES`]（走 stub），
+/// 避免把版本化目录里的临时 exe 写进路径缓存或直接拉起。
+const CN_WINDOWS_PROCESS_IMAGES: [&str; 2] = ["WorkBuddy", "WorkBuddy-app"];
+const AI_WINDOWS_PROCESS_IMAGES: [&str; 1] = ["WorkBuddyAI"];
+
 const CN_MACOS_APPS: [&str; 1] = ["WorkBuddy.app"];
 const AI_MACOS_APPS: [&str; 1] = ["WorkBuddy AI.app"];
 const CN_MACOS_BUNDLE_ID: &str = "com.tencent.workbuddy.mac";
@@ -212,8 +224,45 @@ impl WbVariant {
     // -----------------------------------------------------------------------
     // 本地
     // -----------------------------------------------------------------------
-    /// 官方登录态文件路径（两档位同目录、不同文件）。
+    /// 官方登录态文件路径（**客户端当前真正在读的那一份**）。
+    ///
+    /// WorkBuddy 5.13 起把登录态迁到客户端数据根下的 `auth/`，并在旧路径留
+    /// `<文件名>.migrated` 标记；之后启动只读新路径。切换/读取必须命中同一份文件，
+    /// 否则「写了旧文件、App 读新文件」——表现为提示切换成功、App 重启后仍是原账号。
     pub fn auth_file_path(self) -> PathBuf {
+        let home = home_dir();
+        self.auth_file_path_with(&home, HostOs::current(), |path| path.exists())
+    }
+
+    /// 路径解析本体：存在迁移后的文件就用它，否则回落旧路径。
+    /// `exists` 由调用方注入，便于单测覆盖两条分支而不碰真实磁盘。
+    fn auth_file_path_with(
+        self,
+        home: &Path,
+        os: HostOs,
+        exists: impl Fn(&Path) -> bool,
+    ) -> PathBuf {
+        let migrated = self.migrated_auth_file_path_at(home);
+        if exists(&migrated) {
+            return migrated;
+        }
+        self.auth_file_path_at(home, os)
+    }
+
+    /// 5.13+ 迁移后的登录态路径：`<数据根>/auth/<文件名>`。
+    ///
+    /// 两档位数据根不同（`.workbuddy` / `.workbuddy-ai`），因此文件名也不同。
+    pub fn migrated_auth_file_path_at(self, home: &Path) -> PathBuf {
+        home.join(match self {
+            Self::Cn => CN_DATA_ROOT,
+            Self::Ai => AI_DATA_ROOT,
+        })
+        .join("auth")
+        .join(self.auth_file_name())
+    }
+
+    /// 5.13 之前的旧登录态路径（只作兼容回落与镜像写入）。
+    pub fn legacy_auth_file_path(self) -> PathBuf {
         self.auth_file_path_at(&home_dir(), HostOs::current())
     }
 
@@ -262,6 +311,17 @@ impl WbVariant {
         match self {
             Self::Cn => &CN_WINDOWS_IMAGES,
             Self::Ai => &AI_WINDOWS_IMAGES,
+        }
+    }
+
+    /// Windows 运行时进程映像名（进程枚举 / 关闭 / 运行判定用）。
+    ///
+    /// 比 [`Self::windows_image_names`] 宽：包含版本化布局下的真实进程名
+    /// （国内版 5.13+ 的 `WorkBuddy-app`）。路径探测与启动不使用本列表。
+    pub fn windows_process_image_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Cn => &CN_WINDOWS_PROCESS_IMAGES,
+            Self::Ai => &AI_WINDOWS_PROCESS_IMAGES,
         }
     }
 
@@ -443,10 +503,46 @@ mod tests {
         let legacy = home_dir()
             .join(".local/share/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info");
 
-        assert_eq!(WbVariant::Cn.auth_file_path(), legacy);
-        assert_ne!(
-            WbVariant::Cn.auth_file_path(),
-            WbVariant::Ai.auth_file_path()
+        assert_eq!(
+            WbVariant::Cn.auth_file_path_with(&home_dir(), HostOs::current(), |_| false),
+            legacy,
+            "没有迁移后的文件时必须逐字回落到旧路径"
+        );
+        let effective = WbVariant::Cn.auth_file_path();
+        assert!(
+            effective.to_string_lossy().ends_with("workbuddy-desktop.info"),
+            "{effective:?}"
+        );
+        assert_ne!(effective, WbVariant::Ai.auth_file_path());
+    }
+
+    /// 5.13+ 迁移后的文件存在时必须优先用它：写旧路径等于没写。
+    #[test]
+    fn migrated_auth_path_wins_when_present() {
+        let home = Path::new("/home/tester");
+        let os = HostOs::Windows;
+        let migrated = WbVariant::Cn.migrated_auth_file_path_at(home);
+        assert_eq!(
+            migrated,
+            home.join(".workbuddy").join("auth").join("workbuddy-desktop.info")
+        );
+        assert_eq!(
+            WbVariant::Cn.auth_file_path_with(home, os, |p| p == migrated),
+            migrated
+        );
+        // 消息里存在别的文件（例如旧路径）不影响判定。
+        assert_eq!(
+            WbVariant::Cn.auth_file_path_with(home, os, |_| false),
+            WbVariant::Cn.auth_file_path_at(home, os)
+        );
+        // 国际版走自己的数据根与文件名。
+        assert_eq!(
+            WbVariant::Ai.migrated_auth_file_path_at(home),
+            home.join(".workbuddy-ai").join("auth").join("workbuddy-desktop-ai.info")
+        );
+        assert_eq!(
+            WbVariant::Cn.legacy_auth_file_path().file_name().unwrap(),
+            std::ffi::OsStr::new("workbuddy-desktop.info")
         );
     }
 
@@ -483,6 +579,15 @@ mod tests {
         );
         assert_eq!(
             WbVariant::Ai.windows_image_names(),
+            ["WorkBuddyAI"].as_slice()
+        );
+        // 进程名单比路径名单宽：版本化布局的真实进程也要能被关闭/判定运行中。
+        assert_eq!(
+            WbVariant::Cn.windows_process_image_names(),
+            ["WorkBuddy", "WorkBuddy-app"].as_slice()
+        );
+        assert_eq!(
+            WbVariant::Ai.windows_process_image_names(),
             ["WorkBuddyAI"].as_slice()
         );
         assert_eq!(

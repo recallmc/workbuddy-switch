@@ -104,6 +104,9 @@ pub(crate) fn is_self_image_name(name: &str) -> bool {
 }
 
 /// 精确匹配本档位的 WorkBuddy 映像，禁止子串命中其它档位或 workbuddy-switch。
+///
+/// 用于 **exe 路径** 语义（注册表 / 目录扫描 / 启动）：只认启动器 stub，
+/// 版本化目录里的 `WorkBuddy-app.exe` 不算，避免把临时版本写进路径缓存或直接拉起。
 fn is_workbuddy_image_name(name: &str, variant: WbVariant) -> bool {
     let stem = image_stem(image_name_from_path_str(name));
     variant
@@ -112,10 +115,32 @@ fn is_workbuddy_image_name(name: &str, variant: WbVariant) -> bool {
         .any(|candidate| stem.eq_ignore_ascii_case(candidate))
 }
 
-/// 本档位的 Windows 可执行文件名。
+/// 精确匹配本档位 WorkBuddy 的**运行时进程**映像（同样禁止子串命中）。
+///
+/// 比 [`is_workbuddy_image_name`] 宽：WorkBuddy 5.13+ 的真实进程是
+/// `versions\<版本>\WorkBuddy-app.exe`，顶层 `WorkBuddy.exe` 只是启动后即退出的 stub。
+/// 进程枚举 / 关闭 / 运行判定必须认它，否则关不掉 App，切换账号会「看似成功但不生效」。
+fn is_workbuddy_process_image_name(name: &str, variant: WbVariant) -> bool {
+    let stem = image_stem(image_name_from_path_str(name));
+    variant
+        .windows_process_image_names()
+        .iter()
+        .any(|candidate| stem.eq_ignore_ascii_case(candidate))
+}
+
+/// 本档位的 Windows 可执行文件名（exe 路径语义）。
 fn windows_exe_names(variant: WbVariant) -> Vec<String> {
     variant
         .windows_image_names()
+        .iter()
+        .map(|name| format!("{name}.exe"))
+        .collect()
+}
+
+/// 本档位的 Windows 进程映像文件名（进程枚举语义，含版本化布局的真实进程）。
+fn windows_process_exe_names(variant: WbVariant) -> Vec<String> {
+    variant
+        .windows_process_image_names()
         .iter()
         .map(|name| format!("{name}.exe"))
         .collect()
@@ -306,7 +331,8 @@ fn keep_windows_workbuddy_row(row: &WindowsProcessRow, variant: WbVariant) -> bo
     if is_crashpad_helper_name(&row.name) || is_crashpad_helper_name(file_name) {
         return false;
     }
-    is_workbuddy_image_name(&row.name, variant) || is_workbuddy_image_name(file_name, variant)
+    is_workbuddy_process_image_name(&row.name, variant)
+        || is_workbuddy_process_image_name(file_name, variant)
 }
 
 fn filter_windows_workbuddy_rows(
@@ -394,11 +420,14 @@ pub(crate) fn windows_tasklist_image_rows(image: &str) -> Vec<WindowsProcessRow>
 }
 
 /// 精确映像名收集本档位 WorkBuddy PID，排除本工具、自身 PID 与 crashpad。
+///
+/// 枚举用**进程**映像名（含版本化布局的 `WorkBuddy-app.exe`）：只查 stub 会漏掉
+/// 真实进程，关闭流程会「什么都没关」直接返回成功。
 #[cfg(target_os = "windows")]
 fn windows_workbuddy_process_rows(variant: WbVariant) -> Vec<WindowsProcessRow> {
     let self_pid = std::process::id();
     let mut rows = Vec::new();
-    for exe in windows_exe_names(variant) {
+    for exe in windows_process_exe_names(variant) {
         rows.extend(windows_tasklist_image_rows(&exe));
     }
     filter_windows_workbuddy_rows(&rows, variant)
@@ -1306,6 +1335,75 @@ mod tests {
             windows_exe_names(WbVariant::Cn),
             vec!["WorkBuddy.exe".to_string()]
         );
+        // 进程枚举名单必须包含版本化布局的真实进程，否则关不掉 App。
+        assert_eq!(
+            windows_process_exe_names(WbVariant::Cn),
+            vec!["WorkBuddy.exe".to_string(), "WorkBuddy-app.exe".to_string()]
+        );
+        assert_eq!(
+            windows_process_exe_names(WbVariant::Ai),
+            vec!["WorkBuddyAI.exe".to_string()]
+        );
+    }
+
+    /// WorkBuddy 5.13+ 版本化布局：真实进程是 `versions\<版本>\WorkBuddy-app.exe`。
+    ///
+    /// 进程语义必须认它（否则关闭流程枚举不到进程、认证文件在 App 运行时被写入，
+    /// 表现为「提示切换成功但账号没变」）；exe 路径语义必须**不**认它，
+    /// 启动仍走顶层 stub，避免把版本化目录里的 exe 写进路径缓存。
+    #[test]
+    fn versioned_app_process_is_matched_for_process_but_not_for_path() {
+        let versioned = r"D:\Program Files\WorkBuddy\versions\5.13.1\WorkBuddy-app.exe";
+
+        assert!(is_workbuddy_process_image_name(
+            "WorkBuddy-app.exe",
+            WbVariant::Cn
+        ));
+        assert!(is_workbuddy_process_image_name(versioned, WbVariant::Cn));
+        assert!(is_workbuddy_process_image_name(
+            "workbuddy-app",
+            WbVariant::Cn
+        ));
+        // 跨档位仍然互斥。
+        assert!(!is_workbuddy_process_image_name(
+            "WorkBuddy-app.exe",
+            WbVariant::Ai
+        ));
+        // 仍然禁止子串命中。
+        assert!(!is_workbuddy_process_image_name(
+            "WorkBuddy-app-helper.exe",
+            WbVariant::Cn
+        ));
+        assert!(!is_workbuddy_process_image_name(
+            "workbuddy-switch.exe",
+            WbVariant::Cn
+        ));
+
+        // 路径语义保持严格：版本化 exe 不算可启动路径。
+        assert!(!is_workbuddy_image_name("WorkBuddy-app.exe", WbVariant::Cn));
+        assert!(!is_workbuddy_exe_file_name(
+            Path::new(versioned),
+            WbVariant::Cn
+        ));
+
+        // 进程行过滤：版本化主进程与子进程都要被收进来。
+        let stdout = "\
+4956|WorkBuddy-app|D:\\Program Files\\WorkBuddy\\versions\\5.13.1\\WorkBuddy-app.exe
+9452|WorkBuddy-app|D:\\Program Files\\WorkBuddy\\versions\\5.13.1\\WorkBuddy-app.exe
+5396|WorkBuddy-app|D:\\Program Files\\WorkBuddy\\versions\\5.13.1\\WorkBuddy-app.exe
+4400|workbuddy-switch|C:\\apps\\workbuddy-switch.exe
+";
+        let kept =
+            filter_windows_workbuddy_rows(&parse_windows_process_rows(stdout), WbVariant::Cn);
+        assert_eq!(
+            kept.iter().map(|r| r.pid).collect::<Vec<_>>(),
+            vec![4956, 9452, 5396]
+        );
+        assert!(filter_windows_workbuddy_rows(
+            &parse_windows_process_rows(stdout),
+            WbVariant::Ai
+        )
+        .is_empty());
     }
 
     #[test]

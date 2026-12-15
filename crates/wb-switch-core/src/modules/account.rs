@@ -331,6 +331,113 @@ pub fn upsert_account(updated: &Value) -> std::io::Result<()> {
     save_accounts(&accounts)
 }
 
+/// 官方账号资料接口（返回 uid / nickname / avatarUrl 等）。
+const PROFILE_PATH: &str = "/v2/plugin/account";
+
+/// 资料接口的超时：切换不能被资料刷新拖住，离线时 30s 的默认客户端超时太长。
+const PROFILE_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// 用账号自己的 token 拉一次官方资料，把返回字段合并进 `profile_raw` 并落库。
+///
+/// 为什么切换前必须做：官方头像链接是**带签名的临时 COS URL**（`q-sign-time` 约 7 天），
+/// 账号库里那份迟早过期；直接写进登录态，App 里就表现为「切换后头像没了」
+/// （实测过期链接返回 403 `Request has expired`）。这里顺手把昵称等资料一起刷新。
+///
+/// 失败不影响换号：资料接口不可用时调用方只记日志、继续切换。
+pub async fn refresh_profile(account: &Value) -> Result<Value, String> {
+    tokio::time::timeout(PROFILE_REFRESH_TIMEOUT, refresh_profile_inner(account))
+        .await
+        .map_err(|_| "账号资料刷新超时（已跳过，继续换号）".to_string())?
+}
+
+async fn refresh_profile_inner(account: &Value) -> Result<Value, String> {
+    let mut current = account.clone();
+    let mut response = fetch_official_profile(&current).await;
+    if profile_needs_reauth(&response) {
+        let refreshed = crate::modules::refresh::refresh_account_token(current.clone()).await;
+        if refreshed
+            .get("access_token")
+            .and_then(Value::as_str)
+            .is_some_and(|token| !token.is_empty())
+        {
+            current = refreshed;
+            response = fetch_official_profile(&current).await;
+        }
+    }
+    let data = response
+        .get("data")
+        .filter(|value| value.is_object())
+        .cloned()
+        .ok_or_else(|| official_profile_error(&response))?;
+    let updated = merge_official_profile(&current, &data)?;
+    upsert_account(&updated).map_err(|error| error.to_string())?;
+    Ok(updated)
+}
+
+async fn fetch_official_profile(account: &Value) -> Value {
+    let url = format!(
+        "{}{PROFILE_PATH}",
+        crate::modules::credits::api_base_for(account)
+    );
+    let headers = build_auth_headers(account);
+    crate::modules::config::http_request(&url, "GET", None, Some(&headers)).await
+}
+
+/// 是否需要先刷新 token 再重试：网关以 401/403 拒绝过期 token。
+fn profile_needs_reauth(response: &Value) -> bool {
+    matches!(
+        response.get("code").and_then(Value::as_i64),
+        Some(401) | Some(403)
+    )
+}
+
+/// 资料接口失败文案：带上服务端 code 与 message，便于日志定位。
+fn official_profile_error(response: &Value) -> String {
+    let code = response
+        .get("code")
+        .and_then(Value::as_i64)
+        .unwrap_or(-1);
+    let message = response
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("资料接口返回异常");
+    format!("账号资料刷新失败（code={code}）：{message}")
+}
+
+/// 把官方资料合并进账号记录（纯函数，不落盘）。
+///
+/// 规则：`uid` 以账号库为准、不一致视为错误（防止把 A 的资料写进 B）；
+/// 其余字段整体覆盖进 `profile_raw`（官方是权威源，旧字段缺失时保留本地值）。
+pub fn merge_official_profile(account: &Value, official: &Value) -> Result<Value, String> {
+    let uid = get_str(account, "uid").unwrap_or_default();
+    if let Some(official_uid) = get_str(official, "uid") {
+        if !uid.is_empty() && official_uid != uid {
+            return Err(format!(
+                "资料接口返回的 uid 与账号不一致（{official_uid} != {uid}）"
+            ));
+        }
+    }
+
+    let mut updated = account.clone();
+    let mut profile = match updated.get("profile_raw") {
+        Some(Value::Object(map)) => map.clone(),
+        _ => serde_json::Map::new(),
+    };
+    if let Value::Object(fields) = official {
+        for (key, value) in fields {
+            if key == "uid" {
+                continue;
+            }
+            profile.insert(key.clone(), value.clone());
+        }
+    }
+    if let Some(nickname) = get_str(official, "nickname").filter(|value| !value.trim().is_empty()) {
+        updated["nickname"] = Value::String(nickname);
+    }
+    updated["profile_raw"] = Value::Object(profile);
+    Ok(updated)
+}
+
 /// 备注长度上限（字符数），与前端输入框 maxLength 保持一致。
 const NOTE_MAX_CHARS: usize = 24;
 
@@ -1178,6 +1285,56 @@ mod tests {
         upsert_account_in(&mut accounts, &refreshed);
         assert_eq!(accounts[0]["note"], "工作号");
         assert_eq!(accounts[0]["displayField"], "phone");
+    }
+
+    /// 官方资料合并：头像链接与昵称按官方覆盖，本地保留的其它字段不能丢。
+    #[test]
+    fn official_profile_merge_refreshes_avatar_and_nickname() {
+        let mut local = account("a-1", Some("uid-1"), "旧昵称", None);
+        local["profile_raw"] = json!({
+            "uid": "uid-1",
+            "nickname": "旧昵称",
+            "avatarUrl": "https://cos.example/old.jpg?q-sign-time=1%3B2",
+            "phoneNumber": "138****0000",
+        });
+
+        let merged = merge_official_profile(
+            &local,
+            &json!({
+                "uid": "uid-1",
+                "nickname": "新昵称",
+                "avatarUrl": "https://cos.example/new.jpg?q-sign-time=9%3B10",
+                "uin": "12345",
+            }),
+        )
+        .expect("同 uid 必须合并成功");
+
+        assert_eq!(merged["nickname"], "新昵称");
+        assert_eq!(
+            merged["profile_raw"]["avatarUrl"],
+            "https://cos.example/new.jpg?q-sign-time=9%3B10"
+        );
+        assert_eq!(merged["profile_raw"]["nickname"], "新昵称");
+        assert_eq!(merged["profile_raw"]["uin"], "12345");
+        assert_eq!(
+            merged["profile_raw"]["phoneNumber"], "138****0000",
+            "官方没返回的字段保留本地值"
+        );
+        assert_eq!(merged["uid"], "uid-1");
+        assert_eq!(local["nickname"], "旧昵称", "入参不得被就地修改");
+    }
+
+    /// 官方资料 uid 与账号不一致时必须拒绝：否则会把 A 的头像写进 B。
+    #[test]
+    fn official_profile_merge_rejects_uid_mismatch() {
+        let local = account("a-1", Some("uid-1"), "小明", None);
+        let error = merge_official_profile(&local, &json!({"uid": "uid-2", "nickname": "别人"}))
+            .expect_err("uid 不一致必须拒绝");
+        assert!(error.contains("uid"), "{error}");
+
+        // 官方没带 uid（或账号本身没 uid）时不因校验误拒，照常合并。
+        let no_uid = account("a-2", Some("uid-1"), "小明", None);
+        assert!(merge_official_profile(&no_uid, &json!({"nickname": "新名"})).is_ok());
     }
 }
 

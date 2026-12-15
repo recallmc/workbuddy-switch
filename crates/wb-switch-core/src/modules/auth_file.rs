@@ -172,8 +172,25 @@ pub fn build_auth_obj(acc: &Value) -> Value {
 }
 
 /// 把账号写入官方认证文件（原子写 + 写后校验）。对照 server.py `write_account_to_auth_file`。
+///
+/// 路径按 [`auth_file_path`] 解析：5.13+ 已迁移到数据根 `auth/` 时写新路径。
+/// 旧路径若仍然存在，再镜像写一份——老版本客户端/其它工具读旧文件时不会看到过期账号，
+/// 且 5.13 自己的明文兼容解码对两份内容一视同仁。
 pub fn write_account_to_auth_file(acc: &Value, variant: WbVariant) -> Result<(), String> {
-    write_account_to_auth_file_at(acc, &auth_file_path(variant))
+    let path = auth_file_path(variant);
+    write_account_to_auth_file_at(acc, &path)?;
+
+    let legacy = variant.legacy_auth_file_path();
+    if legacy != path {
+        if let Some(parent) = legacy.parent() {
+            if parent.is_dir() {
+                if let Err(error) = write_account_to_auth_file_at(acc, &legacy) {
+                    eprintln!("[auth] legacy mirror failed: {error}");
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn write_account_to_auth_file_at(acc: &Value, path: &Path) -> Result<(), String> {
@@ -504,19 +521,22 @@ mod tests {
     fn auth_file_path_is_expected_location() {
         let p = auth_file_path(WbVariant::Cn);
         let s = p.to_string_lossy();
+        // 5.13+ 会把登录态迁到数据根 `auth/`；两条路径都合法，但文件名固定，
+        // 且必须落在「旧 CodeBuddyExtension 目录」或「数据根 auth 目录」之一。
+        let migrated = WbVariant::Cn.migrated_auth_file_path_at(&crate::modules::config::home_dir());
         assert!(
-            s.contains("CodeBuddyExtension"),
-            "路径应包含 CodeBuddyExtension: {s}"
+            p == migrated || s.contains("CodeBuddyExtension"),
+            "路径既不是迁移后的数据根 auth，也不是旧 CodeBuddyExtension: {s}"
         );
         assert!(
             s.ends_with("workbuddy-desktop.info"),
             "文件名应为 workbuddy-desktop.info: {s}"
         );
 
-        // 国际版：同目录、不同文件
+        // 国际版：文件名不同（所在目录取决于该档位是否已迁移，不做跨档位目录断言）
         let ai = auth_file_path(WbVariant::Ai);
-        assert_eq!(ai.parent(), p.parent());
         assert!(ai.to_string_lossy().ends_with("workbuddy-desktop-ai.info"));
+        assert_ne!(ai, p);
     }
 
     #[test]
