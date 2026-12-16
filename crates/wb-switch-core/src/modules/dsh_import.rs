@@ -12,6 +12,7 @@
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use crate::modules::config;
 
@@ -23,6 +24,20 @@ const STATE_DIR_NAME: &str = "dsh_import";
 /// Windows `CREATE_NO_WINDOW`：避免每次操作闪出控制台窗口。
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// 创建隐藏控制台的子进程命令（Windows 上加 `CREATE_NO_WINDOW`）。
+/// 宿主是 GUI 子系统，未加该标志的控制台子进程（node --version / tasklist）
+/// 会各自弹出可见的命令行窗口。
+fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
 
 // ---------------------------------------------------------------------------
 // 定位 Node / CLI
@@ -122,10 +137,16 @@ fn node_candidates() -> Vec<PathBuf> {
 }
 
 /// 解析可执行的 Node 路径与版本（需要支持 node:sqlite 与 zstd 的 22.15+）。
+/// 结果进程级缓存：探测会启动 `node --version`，不必每次调用 CLI 都重复执行。
 fn resolve_node() -> Result<(PathBuf, String), String> {
+    static CACHE: OnceLock<Result<(PathBuf, String), String>> = OnceLock::new();
+    CACHE.get_or_init(resolve_node_uncached).clone()
+}
+
+fn resolve_node_uncached() -> Result<(PathBuf, String), String> {
     let mut rejected = Vec::new();
     for candidate in node_candidates() {
-        let output = match Command::new(&candidate).arg("--version").output() {
+        let output = match hidden_command(&candidate).arg("--version").output() {
             Ok(output) => output,
             Err(_) => continue,
         };
@@ -212,13 +233,8 @@ fn truncate_text(text: &str, max_chars: usize) -> String {
 fn run_cli(args: &[&str]) -> Result<Value, String> {
     let cli = resolve_cli()?;
     let (node, _version) = resolve_node()?;
-    let mut command = Command::new(&node);
+    let mut command = hidden_command(&node);
     command.arg(&cli).args(args);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
     let output = command
         .output()
         .map_err(|error| format!("启动 Node 失败（{}）: {error}", node.display()))?;
@@ -255,10 +271,8 @@ fn run_cli(args: &[&str]) -> Result<Value, String> {
 pub fn is_dsh_running() -> bool {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        let mut command = Command::new("tasklist");
+        let mut command = hidden_command("tasklist");
         command.args(["/FO", "CSV", "/NH"]);
-        command.creation_flags(CREATE_NO_WINDOW);
         if let Ok(output) = command.output() {
             let text = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
             return text.contains("\"deepseek harness.exe\"") || text.contains("\"dsh.exe\"");

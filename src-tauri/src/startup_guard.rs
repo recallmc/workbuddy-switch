@@ -38,6 +38,19 @@ const RESUME_GRACE: Duration = Duration::from_secs(30);
 /// 只处理同名进程，避免 pid 复用时误杀无关程序。
 const APP_IMAGE: &str = "wb-switch-rust.exe";
 
+/// 启动期探测子进程（tasklist/taskkill）使用：Windows 上加 `CREATE_NO_WINDOW`，
+/// 避免自启动与第二实例判定时闪出控制台窗口；其它平台原样透传。
+fn hidden_command(program: &str) -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    command
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Heartbeat {
     pub pid: u32,
@@ -169,7 +182,7 @@ fn parse_csv_line(line: &str) -> Vec<String> {
 /// 只有 Windows 有 `tasklist`；其它平台视为查不到（不做接管）。
 #[cfg(target_os = "windows")]
 pub fn process_image(pid: u32) -> Option<String> {
-    let output = Command::new("tasklist")
+    let output = hidden_command("tasklist")
         .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
         .output()
         .ok()?;
@@ -189,7 +202,7 @@ pub fn process_image(pid: u32) -> Option<String> {
 /// 结束进程。调用方必须先确认进程名，避免 pid 复用时误杀。
 #[cfg(target_os = "windows")]
 pub fn kill_process(pid: u32) -> bool {
-    Command::new("taskkill")
+    hidden_command("taskkill")
         .args(["/F", "/PID", &pid.to_string()])
         .output()
         .map(|out| out.status.success())

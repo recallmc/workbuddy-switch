@@ -149,7 +149,7 @@ function scanDshSessions(dshHome) {
 function isDshRunning() {
   if (process.platform !== 'win32') return false;
   try {
-    const out = execFileSync('tasklist', ['/FO', 'CSV', '/NH'], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+    const out = execFileSync('tasklist', ['/FO', 'CSV', '/NH'], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, windowsHide: true });
     return /"DeepSeek Harness\.exe"/i.test(out) || /"dsh\.exe"/i.test(out);
   } catch {
     return false;

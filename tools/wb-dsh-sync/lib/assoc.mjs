@@ -49,7 +49,7 @@ export function analyzeDshDelta(events, baselineSeq) {
 export function isDshRunning() {
   if (process.platform !== 'win32') return false;
   try {
-    const out = execFileSync('tasklist', ['/FO', 'CSV', '/NH'], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+    const out = execFileSync('tasklist', ['/FO', 'CSV', '/NH'], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, windowsHide: true });
     return /"DeepSeek Harness\.exe"/i.test(out) || /"dsh\.exe"/i.test(out);
   } catch {
     return false;
@@ -60,14 +60,14 @@ export function isDshRunning() {
 export function isWorkBuddyRunning() {
   if (process.platform === 'win32') {
     try {
-      const out = execFileSync('tasklist', ['/FO', 'CSV', '/NH'], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+      const out = execFileSync('tasklist', ['/FO', 'CSV', '/NH'], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, windowsHide: true });
       return /"(WorkBuddy|WorkBuddy-app)\.exe"/i.test(out);
     } catch {
       return false;
     }
   }
   try {
-    const out = execFileSync('pgrep', ['-f', 'WorkBuddy'], { encoding: 'utf8' });
+    const out = execFileSync('pgrep', ['-f', 'WorkBuddy'], { encoding: 'utf8', windowsHide: true });
     return out.trim().length > 0;
   } catch {
     return false;
