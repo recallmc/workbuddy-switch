@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseSessionBytes } from '../lib/wb-source.mjs';
-import { convertTurns, withEndSeed, normalizeTitle, pickRawTitle } from '../lib/convert.mjs';
+import { convertTurns, withEndSeed, normalizeTitle, pickRawTitle, buildSessionHeader } from '../lib/convert.mjs';
 
 function wb(lines) {
   return Buffer.from(`${lines.map((l) => JSON.stringify(l)).join('\n')}\n`, 'utf8');
@@ -42,6 +42,8 @@ test('turn/step/tool events follow DSH seed shape', () => {
   assert.deepEqual(blocks.map((b) => b.type), ['reasoning', 'text', 'tool-call']);
   assert.equal(blocks[2].id, 'c1');
   assert.equal(am.data.message.source.kind, 'model');
+  assert.equal(am.data.message.source.provider, 'deepseek-account');
+  assert.equal(am.data.message.source.model, 'deepseek-flash');
   const callEv = conv.events.find((e) => e.type === 'tool/call');
   const resEv = conv.events.find((e) => e.type === 'tool/result');
   assert.equal(callEv.data.arguments, '{"command":"ls"}');
@@ -111,4 +113,14 @@ test('normalizeTitle truncates to 80 UTF-8 bytes and collapses whitespace', () =
   assert.equal(pickRawTitle({ custom_title: 'c', title: 't' }, 'ai'), 'c');
   assert.equal(pickRawTitle({ custom_title: '', title: 't' }, 'ai'), 't');
   assert.equal(pickRawTitle({ custom_title: '', title: '' }, 'ai'), 'ai');
+});
+
+
+test('buildSessionHeader omits agentPreset so imported sessions use the deployment default preset', () => {
+  const header = buildSessionHeader({ id: 'session-abc', cwd: 'D:////WS', createdAt: 123 });
+  assert.deepEqual(header, {
+    type: 'session', version: 4, id: 'session-abc', createdAt: 123,
+    cwd: 'D:////WS', isSeeded: false, delegationDepth: 0,
+  });
+  assert.equal('agentPreset' in header, false);
 });

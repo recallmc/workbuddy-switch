@@ -14,7 +14,7 @@ import {
   readDshLog, encodeDshLog, encodeEventsAppend, attachmentExists, ensureAttachment, sha256,
 } from './lib/dsh-store.mjs';
 import { readWbSessions, readWbWorkspaceNames, buildJsonlIndex, parseSessionBytes, settledTurnsPrefix } from './lib/wb-source.mjs';
-import { convertTurns, withEndSeed, normalizeTitle, pickRawTitle } from './lib/convert.mjs';
+import { convertTurns, withEndSeed, normalizeTitle, pickRawTitle, buildSessionHeader } from './lib/convert.mjs';
 import { makeImageResolver } from './lib/images.mjs';
 import { statePaths, loadLinks, saveLinks, appendRunLog, newRunId } from './lib/links.mjs';
 import { findDshExe, validateSessionLogs } from './lib/validate.mjs';
@@ -27,6 +27,9 @@ import {
 } from './lib/assoc.mjs';
 import { extractDshTurns, buildWbRecordsFromTurns, makeWbReverseImageResolver } from './lib/reverse.mjs';
 import { reverseSyncEntry } from './lib/link-reverse.mjs';
+import {
+  LEGACY_PROVIDER, resolveImportRoute, rewriteLegacyProvider, buildContextCheckpoint, inspectContextFit,
+} from './lib/context-fit.mjs';
 
 const ACTIVE_WINDOW_MS = 10 * 60 * 1000;
 const VERSION = '0.2.0';
@@ -34,13 +37,15 @@ const VERSION = '0.2.0';
 const HELP = `wb-dsh-sync ${VERSION} — 把 WorkBuddy 的工作区与会话导入 DSH（DeepSeek Harness）
 
 用法:
-  node tools/wb-dsh-sync/cli.mjs <plan|sync|verify|rollback|purge|dedupe|link-status|link|link-sync|inspect> [选项]
+  node tools/wb-dsh-sync/cli.mjs <plan|sync|verify|repair|rollback|purge|dedupe|link-status|link|link-sync|inspect> [选项]
 
 命令:
   plan        只读：扫描并输出将要做的事（新增/追加/跳过原因），不改任何文件
   sync        执行同步；不带 --apply 时等同 plan。先备份，逐会话转换 + 官方校验，再写入
   verify      离线校验 DSH 存储：workspace.json 不变量、会话日志（DSH 官方 validateSessionLog）、
               附件引用、投影缓存标题（侧栏标题来源）
+  repair      修复已导入会话：将未注册的 workbuddy-import provider 改为 DSH 默认路由，
+              并为超出上下文预算的会话追加压缩检查点（完整日志保留，补写失败可回滚备份）
   rollback    按备份回滚某次 sync（--run <runId>）
   purge       移除本工具导入的全部会话/工作区/投影缓存（移到备份目录，可恢复），用于重新导入
   dedupe      清理 DSH 侧「同一对话的多条记录」：按轮次指纹分组，保留最完整的一条，其余移入备份目录
@@ -60,6 +65,8 @@ const HELP = `wb-dsh-sync ${VERSION} — 把 WorkBuddy 的工作区与会话导�
   --active-window=<min>   活跃会话判定窗口分钟数（默认 10；窗口内改动的会话先跳过）
   --no-title-sync         增量时不同步 WorkBuddy 的标题变化
   --run=<runId>           rollback 目标
+  --context-trigger=<tokens>  repair/sync 自动压缩触发估算 token 数（默认 520000）
+  --context-retain=<tokens>   repair/sync 压缩后保留最近轮次的估算 token 预算（默认 350000）
   --all                   verify 时校验 DSH 内全部会话（默认只校验映射表登记过的）
   --direction=<auto|to-dsh|to-wb>  link-sync 同步方向（默认 auto：按各会话状态自动判断）
 
@@ -96,10 +103,13 @@ function buildEnv(args) {
   if (!fs.existsSync(paths.sessionsDir)) throw new Error(`找不到 DSH sessions 目录: ${paths.sessionsDir}`);
   return {
     wbHome, dshHome, stateDir, activeWindowMs, dshPaths: paths,
+    importRoute: resolveImportRoute(dshHome),
     dshExe: findDshExe(),
     only: args.only ? String(args.only).split(',').map((s) => s.trim()).filter(Boolean) : null,
     titleSync: !args.noTitleSync,
     noDedupe: !!args.noDedupe,
+    contextTriggerTokens: args.contextTrigger ? Number(args.contextTrigger) : undefined,
+    contextRetainTokens: args.contextRetain ? Number(args.contextRetain) : undefined,
   };
 }
 
@@ -390,16 +400,20 @@ function materialize(env, action, resolveImageWithMap) {
     return r;
   };
 
+  const route = env.importRoute || resolveImportRoute(env.dshHome);
+
   if (action.op === 'create') {
     // 只转换计划确认过的已落定前缀（按计划时的边界切片，避免生成中的内容漂移）
     const boundary = Number.isFinite(action.wbOffsetAfter) ? Math.min(action.wbOffsetAfter, buf.length) : buf.length;
     const parsed = parseSessionBytes(buf.subarray(0, boundary));
-    const conv = convertTurns({ turns: parsed.turns, startTurn: 0, startSeq: 0, startTime: 0, title: action.title, titleAfterFirst: true, resolveImage: resolve });
+    const conv = convertTurns({
+      turns: parsed.turns, startTurn: 0, startSeq: 0, startTime: 0, title: action.title, titleAfterFirst: true,
+      resolveImage: resolve, provider: route.provider, model: route.model,
+    });
     const events = withEndSeed(conv.events, conv.nextSeq, conv.lastTime);
-    const header = {
-      type: 'session', version: 4, id: action.dshId, createdAt: events[0]?.time ?? Date.now(),
-      cwd: action.cwd, isSeeded: false, delegationDepth: 0, agentPreset: 'unrestricted',
-    };
+    const header = buildSessionHeader({
+      id: action.dshId, cwd: action.cwd, createdAt: events[0]?.time ?? Date.now(),
+    });
     return { header, newEvents: events, fullEvents: events, conv, imgMap, titleEvent: null };
   }
 
@@ -411,7 +425,7 @@ function materialize(env, action, resolveImageWithMap) {
   const dparsed = parseSessionBytes(delta);
   const conv = convertTurns({
     turns: dparsed.turns, startTurn: action.prevTurns, startSeq: action.prevLastSeq + 1, startTime: action.prevLastTime,
-    resolveImage: resolve,
+    resolveImage: resolve, provider: route.provider, model: route.model,
   });
   const newEvents = [...conv.events];
   let nextSeq = conv.nextSeq;
@@ -483,6 +497,8 @@ function applySync(env, plan, args) {
   const state = loadWorkspaceState(env.dshHome);
   const links = plan.links;
   const resolveImage = makeImageResolver(env.wbHome);
+  const route = env.importRoute || resolveImportRoute(env.dshHome);
+  const contextOpts = { route, triggerTokens: env.contextTriggerTokens, retainTokens: env.contextRetainTokens };
   const now = new Date().toISOString();
 
   const succeeded = [];
@@ -498,6 +514,15 @@ function applySync(env, plan, args) {
         action.dshFile = ex.file;
       }
       mat = materialize(env, action, resolveImage);
+
+      // 活跃上下文超预算时追加 DSH 原生压缩检查点（保留完整日志，只替换 surface 前缀）
+      if (env.contextFit !== false) {
+        const cp = buildContextCheckpoint(mat.header, mat.fullEvents, contextOpts);
+        if (cp) {
+          mat.newEvents = [...mat.newEvents, ...cp.events];
+          mat.fullEvents = [...mat.fullEvents, ...cp.events];
+        }
+      }
 
       // 官方校验（写前）
       if (env.dshExe) {
@@ -554,7 +579,7 @@ function applySync(env, plan, args) {
         title: action.title,
         turns: (action.op === 'create' ? 0 : action.prevTurns) + action.turnsToSync,
         lastSeq: lastEvent.seq,
-        lastTime: mat.conv.lastTime,
+        lastTime: Number(lastEvent.time) || mat.conv.lastTime,
         events: totalEvents,
         wbOffset: action.wbOffsetAfter,
         wbDigest: action.wbDigestAfter,
@@ -664,6 +689,16 @@ function verify(env, args) {
       const pc = checkTitleCheckpoint(env.dshHome, log.header, expected);
       if (pc.ok) cachedTitle = pc.title;
       else errors.push(`会话 ${sid} 投影缓存标题不可用（DSH 侧栏会显示未命名）: ${pc.reason}${pc.actual ? `（缓存值 ${pc.actual}）` : ''}`);
+    }
+
+    if (importedIds.has(sid)) {
+      const fit = inspectContextFit(log.events);
+      if (fit.legacyProviderEvents > 0) {
+        errors.push(`会话 ${sid} 仍有 ${fit.legacyProviderEvents} 条未注册 provider ${LEGACY_PROVIDER}（运行 repair 修复，否则 compact 会失败）`);
+      }
+      if (fit.activeTokens > 900_000) {
+        errors.push(`会话 ${sid} 活跃上下文约 ${fit.activeTokens} tokens，超出模型安全预算（运行 repair 追加压缩检查点）`);
+      }
     }
 
     // 附件引用
@@ -1330,6 +1365,154 @@ function linkSync(env, args) {
 }
 
 // ---------------------------------------------------------------------------
+// repair：已有导入会话的 provider 合法化 + 超大上下文压缩检查点
+// ---------------------------------------------------------------------------
+function repairSessions(env, args) {
+  if (args.apply && isDshRunning()) {
+    throw new Error('检测到 DeepSeek Harness 正在运行。请先完全退出 DSH（含托盘/后台）再执行 repair --apply。');
+  }
+  const route = env.importRoute || resolveImportRoute(env.dshHome);
+  const links = loadLinks(env.stateDir);
+  const only = args.only ? String(args.only).split(',').map((x) => x.trim()).filter(Boolean) : null;
+  const targets = [];
+  const seen = new Set();
+  for (const [wbId, entry] of Object.entries(links.sessions)) {
+    if (!entry || entry.aliasOf || !entry.dshSessionId) continue;
+    if (only && !only.some((prefix) => wbId.startsWith(prefix))) continue;
+    if (seen.has(entry.dshSessionId)) continue;
+    seen.add(entry.dshSessionId);
+    targets.push({ wbId, entry });
+  }
+
+  const runId = newRunId();
+  const { backupsDir, linksFile } = statePaths(env.stateDir);
+  const backupRoot = path.join(backupsDir, runId);
+  const warnings = [];
+  const pending = [];
+  const results = [];
+  let unchanged = 0;
+
+  for (const { wbId, entry } of targets) {
+    const pk = entry.projectKey || projectKey(entry.cwd || '');
+    const expected = path.join(env.dshPaths.sessionsDir, pk, entry.dshSessionId, 'session.v4.jsonl.zstd');
+    const file = fs.existsSync(expected) ? expected : (findSessionFiles(env.dshHome, entry.dshSessionId)[0] || null);
+    if (!file) {
+      results.push({ wbId, dshId: entry.dshSessionId, ok: false, error: '会话文件不存在' });
+      continue;
+    }
+    let log;
+    try { log = readDshLog(fs.readFileSync(file)); } catch (error) {
+      results.push({ wbId, dshId: entry.dshSessionId, ok: false, error: `日志解码失败: ${error.message}` });
+      continue;
+    }
+    const before = inspectContextFit(log.events);
+    const rewritten = rewriteLegacyProvider(log.events, route);
+    const cp = buildContextCheckpoint(log.header, log.events, {
+      route,
+      triggerTokens: env.contextTriggerTokens,
+      retainTokens: env.contextRetainTokens,
+    });
+    const newEvents = cp ? [...log.events, ...cp.events] : log.events;
+    if (rewritten === 0 && !cp) { unchanged += 1; continue; }
+    const after = inspectContextFit(newEvents);
+
+    if (env.dshExe) {
+      const verdicts = validateSessionLogs(env.dshExe, [{ id: entry.dshSessionId, header: log.header, events: newEvents }]);
+      const verdict = verdicts.get(entry.dshSessionId);
+      if (!verdict || !verdict.ok) {
+        results.push({ wbId, dshId: entry.dshSessionId, ok: false, error: `DSH 官方校验拒绝: ${verdict ? verdict.error : '无结果'}` });
+        continue;
+      }
+    } else {
+      warnings.push('未找到 DSH 可执行文件，repair 跳过 validateSessionLog 校验');
+    }
+
+    const titleEv = log.events.findLast((e) => e.type === 'session/title');
+    const title = entry.title || titleEv?.data?.title || '';
+    const item = {
+      wbId, dshId: entry.dshSessionId, title, file, ok: true,
+      rewrittenProvider: rewritten,
+      compacted: !!cp,
+      shadowedNodes: cp ? cp.shadowedSeqs.length : 0,
+      summaryChars: cp ? cp.summaryText.length : 0,
+      beforeTokens: before.activeTokens,
+      afterTokens: after.activeTokens,
+      beforeSurfaceNodes: before.surfaceNodes,
+      afterSurfaceNodes: after.surfaceNodes,
+      eventsBefore: log.events.length,
+      eventsAfter: newEvents.length,
+    };
+    pending.push({ item, header: log.header, events: newEvents, cp, entry, title, wbId });
+    results.push(item);
+  }
+
+  const summary = {
+    runId,
+    applied: !!args.apply,
+    route,
+    totals: {
+      linked: targets.length,
+      toRepair: pending.length,
+      unchanged,
+      failed: results.filter((r) => !r.ok).length,
+      providerRewritten: pending.filter((p) => p.item.rewrittenProvider > 0).length,
+      compacted: pending.filter((p) => p.cp).length,
+    },
+    results,
+    warnings,
+    backupRoot: args.apply && pending.length > 0 ? backupRoot : null,
+  };
+  if (!args.apply || pending.length === 0) return summary;
+
+  fs.mkdirSync(backupRoot, { recursive: true });
+  if (fs.existsSync(linksFile)) fs.copyFileSync(linksFile, path.join(backupRoot, 'links.json'));
+  const manifest = { runId, createdAt: new Date().toISOString(), route, items: [] };
+  for (const p of pending) {
+    const item = p.item;
+    const backupFile = path.join(backupRoot, 'sessions', `${item.dshId}.zstd`);
+    fs.mkdirSync(path.dirname(backupFile), { recursive: true });
+    fs.copyFileSync(item.file, backupFile);
+    const pcFile = projcacheFile(env.dshHome, item.dshId);
+    let pcBackup = null;
+    if (fs.existsSync(pcFile)) {
+      pcBackup = path.join(backupRoot, 'projcache', `${item.dshId}.json`);
+      fs.mkdirSync(path.dirname(pcBackup), { recursive: true });
+      fs.copyFileSync(pcFile, pcBackup);
+      // 修复改写了旧事件（provider）或追加了压缩 replace：旧投影行（尤其是
+      // compactionAnsweredRoute / contextBreakdown / contextTimeline）已与日志不一致，
+      // 必须丢弃整个缓存记录，只保留新 title 行，让 DSH 打开时从日志冷折叠重建。
+      fs.rmSync(pcFile, { force: true });
+    }
+    const tmp = `${item.file}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, encodeDshLog(p.header, p.events));
+    fs.renameSync(tmp, item.file);
+    const lastEvent = p.events[p.events.length - 1];
+    let pcResult = null;
+    if (p.title) {
+      pcResult = writeTitleCheckpoint(env.dshHome, { header: p.header, lastSeq: lastEvent.seq, title: p.title });
+    }
+    if (p.cp) {
+      const live = links.sessions[p.wbId];
+      live.lastSeq = lastEvent.seq;
+      live.lastTime = Number(lastEvent.time) || live.lastTime;
+      live.events = p.events.length;
+    }
+    appendRunLog(env.stateDir, {
+      runId, event: 'session_repaired', wbId: p.wbId, dshId: item.dshId,
+      rewrittenProvider: item.rewrittenProvider, compacted: item.compacted,
+      beforeTokens: item.beforeTokens, afterTokens: item.afterTokens,
+    });
+    manifest.items.push({
+      ...item, backup: backupFile, projcacheBackup: pcBackup, projcacheAction: pcResult?.action || null,
+    });
+  }
+  saveLinks(env.stateDir, links);
+  fs.writeFileSync(path.join(backupRoot, 'repair-manifest.json'), JSON.stringify({ ...summary, manifest }, null, 2));
+  appendRunLog(env.stateDir, { runId, event: 'repair_finished', repaired: pending.length, compacted: summary.totals.compacted });
+  return summary;
+}
+
+// ---------------------------------------------------------------------------
 // inspect
 // ---------------------------------------------------------------------------
 function inspect(env) {
@@ -1395,6 +1578,22 @@ async function main() {
     const report = verify(env, args);
     if (args.json) console.log(JSON.stringify(report, null, 2)); else printVerify(report);
     if (!report.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (cmd === 'repair') {
+    const result = repairSessions(env, args);
+    if (args.json) console.log(JSON.stringify(result, null, 2));
+    else {
+      console.log(`repair（${result.route.provider}/${result.route.model}）：扫描 ${result.totals.linked} 个导入会话，待修复 ${result.totals.toRepair}（provider ${result.totals.providerRewritten}，压缩上下文 ${result.totals.compacted}），未变化 ${result.totals.unchanged}，失败 ${result.totals.failed}`);
+      for (const item of result.results) {
+        if (!item.ok) { console.log(`  ✗ ${item.wbId.slice(0, 8)} ${item.error}`); continue; }
+        console.log(`  • ${item.wbId.slice(0, 8)} 「${item.title || '(无标题)'}」 provider 改写 ${item.rewrittenProvider} 条，${item.compacted ? `压缩检查点：${item.shadowedNodes} 节点 → 摘要 ${item.summaryChars} 字符` : '无需压缩'}，活跃 token ≈ ${item.beforeTokens} → ${item.afterTokens}`);
+      }
+      for (const w of result.warnings.slice(0, 5)) console.log(`  ! ${w}`);
+      if (!args.apply) console.log('（未加 --apply：仅预演，未写入）');
+      else if (result.backupRoot) console.log(`备份与清单: ${result.backupRoot}`);
+    }
     return;
   }
 

@@ -40,9 +40,13 @@ node tools/wb-dsh-sync/cli.mjs sync --apply
 # 只同步指定会话（id 或前缀，试点/补漏用）
 node tools/wb-dsh-sync/cli.mjs sync --apply --only=49e1782b,2b4257f7
 
-# 离线校验 DSH 存储（不变量 + 官方 validateSessionLog + 附件引用 + 投影缓存标题）
+# 离线校验 DSH 存储（不变量 + 官方 validateSessionLog + 附件引用 + 投影缓存标题 + provider/上下文预算）
 node tools/wb-dsh-sync/cli.mjs verify
 node tools/wb-dsh-sync/cli.mjs verify --all
+
+# 修复已导入会话：provider 合法化 + 超大活跃上下文追加 DSH 原生压缩检查点（先预演，加 --apply 才写入并备份）
+node tools/wb-dsh-sync/cli.mjs repair
+node tools/wb-dsh-sync/cli.mjs repair --apply
 
 # 按备份回滚某次 sync
 node tools/wb-dsh-sync/cli.mjs rollback --run=20261215-154903
@@ -62,7 +66,28 @@ node tools/wb-dsh-sync/cli.mjs link-sync --apply --only=<wbId前缀> --direction
 
 选项：`--wb-home=<dir>`（默认 `~/.workbuddy`）、`--dsh-home=<dir>`（默认 `$DSH_HOME` 或 `~/.dsh-home`）、
 `--state-dir=<dir>`（默认 `~/.wb-switch/dsh_import`）、`--active-window=<分钟>`（默认 10）、
-`--no-title-sync`、`--no-dedupe`、`--json`、`--all`、`--direction=<auto|to-dsh|to-wb>`。
+`--no-title-sync`、`--no-dedupe`、`--json`、`--all`、`--direction=<auto|to-dsh|to-wb>`、
+`--context-trigger=<tokens>`（默认 520000）、`--context-retain=<tokens>`（默认 350000）。
+
+## 上下文适配：provider 与压缩检查点
+
+- **assistant 消息的 source.provider/model 必须是 DSH 已注册路由**。旧版本写成伪 provider `workbuddy-import`，DSH 执行
+  `/compact` 或自动压缩时会报 `no adapter registered for provider "workbuddy-import"`（它按最后一条 assistant 的
+  answered route 选摘要模型）。现在导入会读取 `DSH_HOME/profiles/desktop/cordis.patch.yml` 的 `agent-default-model`
+  （缺省 `deepseek-account` / `deepseek-flash`；可用 `WB_DSH_IMPORT_PROVIDER` / `WB_DSH_IMPORT_MODEL` 覆盖）。
+- **超大上下文自动压缩**：WorkBuddy 原始日志包含全部历史，单会话可达数百万 token，超过 DSH 的 1,048,576 上下文上限，
+  且单次压缩请求本身也会超限。`sync` 与 `repair` 在活跃 surface 估算超过 520k token 时，会按 DSH 原生压缩事务追加：
+  `compaction/start → compaction/summary → user/message(surfaceOp replace, source.kind=compact-checkpoint) → compaction/end`，
+  保留最近轮次（预算约 350k token），把更早的 surface 替换为摘要（优先复用 WorkBuddy 的 `<cb_summary>`，并附各轮要点）。
+  **完整原始事件仍保留在会话日志中**，只改变 DSH 的活跃上下文投影；之后的增量同步会继续在末尾追加。
+- **不写死 agent preset**：导入会话的 header 不再写 `agentPreset: "unrestricted"`（那是第三方插件
+  `dsh-purge-community` 注册的预设，缺该插件/插件被禁用/换一台 DSH 时会报 `Unknown agent preset: unrestricted`
+  导致会话无法恢复）。省略该字段时 DSH 按部署当前默认预设运行，并在首次运行时自动补记 `agent-preset/selected`，
+  导入的会话因此可跨环境直接使用。
+- **已有导入会话**用 `repair --apply` 一次性修复（只读取 `links.json` 的正式条目；DSH 必须退出；写前备份到
+  `backups/<runId>/repair-manifest.json`，会话与投影缓存原文件也在同一备份目录，可手工还原）。
+- `verify` 会拒绝仍含 `workbuddy-import` provider 或活跃估算超过 900k token 的导入会话，提示运行 `repair`。
+- 阈值可用 `--context-trigger` / `--context-retain` 或环境变量 `WB_DSH_CONTEXT_TRIGGER_TOKENS` / `WB_DSH_CONTEXT_RETAIN_TOKENS` 调整。
 
 ## 会话关联（DSH ↔ WorkBuddy 双向同步）
 

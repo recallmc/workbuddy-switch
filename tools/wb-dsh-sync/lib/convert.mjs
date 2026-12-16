@@ -1,9 +1,12 @@
 // WorkBuddy 会话（user/assistant/reasoning/function_call/result + image_blob_ref）→ DSH v4 种子会话事件。
 // 事件形状照 DSH 官方导入插件 @deepseek-ai/dsh-deepseek-chat-import 的 LogBuilder 构造。
 import crypto from 'node:crypto';
+import { DEFAULT_ROUTE } from './context-fit.mjs';
 
-export const PROVIDER = 'workbuddy-import';
-export const MODEL = 'workbuddy-import';
+// 必须使用 DSH 已注册的 provider/model（compact 摘要按 answered route 选适配器；
+// 之前的伪 provider `workbuddy-import` 会导致 `no adapter registered for provider`）。
+export const PROVIDER = DEFAULT_ROUTE.provider;
+export const MODEL = DEFAULT_ROUTE.model;
 export const MAX_TITLE_BYTES = 80;
 
 const defaultIdGen = () => crypto.randomUUID();
@@ -105,7 +108,10 @@ function defaultImageName(ref) {
  * @returns {{events:Array, nextSeq:number, lastTurn:number, lastTime:number, warnings:string[], images:Set<string>, turns:number}}
  */
 export function convertTurns(opts) {
-  const { turns, startSeq = 0, startTurn = 0, startTime = 0, resolveImage, title = '', titleAfterFirst = false } = opts;
+  const {
+    turns, startSeq = 0, startTurn = 0, startTime = 0, resolveImage, title = '', titleAfterFirst = false,
+    provider = PROVIDER, model = MODEL,
+  } = opts;
   const idGen = opts.idGen || defaultIdGen;
   const ctx = { seq: startSeq, turn: startTurn, time: startTime, events: [], warnings: [], images: new Set() };
 
@@ -207,7 +213,7 @@ export function convertTurns(opts) {
             id: idGen(),
             role: 'assistant',
             content,
-            source: { kind: 'model', provider: PROVIDER, model: MODEL },
+            source: { kind: 'model', provider, model },
           },
           stream: [],
         },
@@ -297,6 +303,28 @@ export function convertTurns(opts) {
     warnings: ctx.warnings,
     images: ctx.images,
     turns: turns.length,
+  };
+}
+
+
+/**
+ * 构造导入会话的 DSH header（v4 session）。
+ *
+ * 不写 `agentPreset`：该字段若写死成某个第三方预设（如 dsh-purge-community 提供的
+ * `unrestricted`），在没装该插件、插件被禁用或换一台 DSH 的机器上恢复会话会直接失败，
+ * 报 `Unknown agent preset: unrestricted`。DSH 对没有 preset 记录的会话（官方文档明示
+ * 「由导入器或不带 preset 名单的 profile 写入的」）按部署当前默认预设运行，并在首次
+ * 运行时自动补记 `agent-preset/selected`，因此导入的会话可跨环境直接使用。
+ */
+export function buildSessionHeader({ id, cwd, createdAt }) {
+  return {
+    type: 'session',
+    version: 4,
+    id,
+    createdAt,
+    cwd,
+    isSeeded: false,
+    delegationDepth: 0,
   };
 }
 

@@ -22,7 +22,8 @@
     "dsh:sync": "node tools/wb-dsh-sync/cli.mjs sync",
     "dsh:verify": "node tools/wb-dsh-sync/cli.mjs verify",
     "dsh:link-status": "node tools/wb-dsh-sync/cli.mjs link-status",
-    "dsh:link-sync": "node tools/wb-dsh-sync/cli.mjs link-sync"
+    "dsh:link-sync": "node tools/wb-dsh-sync/cli.mjs link-sync",
+    "dsh:repair": "node tools/wb-dsh-sync/cli.mjs repair"
   },
   "dependencies": {
     "@fontsource-variable/bricolage-grotesque": "^5.3.0",
