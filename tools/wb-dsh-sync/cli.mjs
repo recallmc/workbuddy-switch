@@ -20,6 +20,7 @@ import { statePaths, loadLinks, saveLinks, appendRunLog, newRunId } from './lib/
 import { findDshExe, validateSessionLogs } from './lib/validate.mjs';
 import { writeTitleCheckpoint, checkTitleCheckpoint, projcacheFile } from './lib/projcache.mjs';
 import { wbTurnFingerprints, dshTurnFingerprints, groupDuplicates, pickCanonical } from './lib/fingerprint.mjs';
+import { reconcileAliasGroup, resolveFormalKey } from './lib/alias-links.mjs';
 import { WB_WORKSPACE_SUFFIX, workspaceTitle } from './lib/naming.mjs';
 import {
   buildLinkStatus, analyzeDshDelta, isWorkBuddyRunning,
@@ -108,6 +109,7 @@ function buildEnv(args) {
     only: args.only ? String(args.only).split(',').map((s) => s.trim()).filter(Boolean) : null,
     titleSync: !args.noTitleSync,
     noDedupe: !!args.noDedupe,
+    allowActive: !!args.allowActive,
     contextTriggerTokens: args.contextTrigger ? Number(args.contextTrigger) : undefined,
     contextRetainTokens: args.contextRetain ? Number(args.contextRetain) : undefined,
   };
@@ -268,6 +270,9 @@ function buildPlan(env) {
     const { action, info } = c;
     const wbId = action.wbId;
     const prev = links.sessions[wbId];
+    // 已关联的正式条目以其登记的实际 DSH 会话为准：规范副本翻转后，新的正式条目
+    // 键（wbId）与最初创建的 DSH 会话 id（session-<旧 wbId>）可以不同。
+    if (prev && !prev.aliasOf && prev.dshSessionId) action.dshId = prev.dshSessionId;
 
     const canonId = canonicalOf.get(wbId);
     if (canonId) {
@@ -630,19 +635,41 @@ function applySync(env, plan, args) {
     appendRunLog(env.stateDir, { runId, event: 'workspace_updated' });
   }
   flushManifest();
-  // 跨账号同对话副本：只登记别名指向规范副本，不新建 DSH 会话
+  // 跨账号同对话副本：只登记别名指向正式条目，不新建 DSH 会话。
+  // 规范副本翻转时把旧正式条目的基线按已同步轮数重算到新副本文件上（旧副本降为别名），
+  // 绝不把正式条目降级成别名，也绝不留下互指别名（详见 lib/alias-links.mjs）。
+  const rebaseBaseline = (oldEntry, oldFormalWb, canonWb) => {
+    try {
+      const index = buildJsonlIndex(env.wbHome);
+      const oldInfo = index.get(oldFormalWb);
+      const newInfo = index.get(canonWb);
+      if (!oldInfo || !newInfo) return null;
+      const turns = Number(oldEntry.turns);
+      if (!Number.isFinite(turns) || turns < 0) return null;
+      const oldBuf = fs.readFileSync(oldInfo.path);
+      const newBuf = fs.readFileSync(newInfo.path);
+      const oldParsed = parseSessionBytes(oldBuf);
+      const newParsed = parseSessionBytes(newBuf);
+      if (oldParsed.turns.length < turns || newParsed.turns.length < turns) return null;
+      // 前半段必须是同一对话（轮次指纹逐一相同），否则不能把基线挪用过去
+      const oldFps = wbTurnFingerprints(oldParsed.turns.slice(0, turns));
+      const newFps = wbTurnFingerprints(newParsed.turns.slice(0, turns));
+      for (let i = 0; i < turns; i += 1) if (oldFps[i] !== newFps[i]) return null;
+      const offset = turns === 0 ? 0 : newParsed.turns[turns - 1].endOffset;
+      if (!Number.isFinite(offset) || offset > newBuf.length) return null;
+      return { wbOffset: offset, wbDigest: sha256(newBuf.subarray(0, offset)), wbUpdatedAt: null };
+    } catch {
+      return null;
+    }
+  };
   let aliasCount = 0;
   for (const [canonWb, aliases] of Object.entries(plan.aliasesOf || {})) {
-    const canonEntry = links.sessions[canonWb];
-    if (!canonEntry) continue;
-    for (const aliasWb of aliases) {
-      if (links.sessions[aliasWb]?.aliasOf) continue;
-      const a = plan.actions.find((x) => x.wbId === aliasWb);
-      links.sessions[aliasWb] = {
-        aliasOf: canonWb, dshSessionId: canonEntry.dshSessionId, cwd: canonEntry.cwd,
-        projectKey: canonEntry.projectKey, title: a?.title || canonEntry.title, alias: true,
-      };
-      aliasCount += 1;
+    if (!links.sessions[canonWb]) continue;
+    const titleOf = (wbId) => plan.actions.find((x) => x.wbId === wbId)?.title || links.sessions[wbId]?.title;
+    const res = reconcileAliasGroup(links.sessions, canonWb, aliases, { titleOf, rebaseBaseline });
+    aliasCount += res.aliasCount;
+    if (res.migratedFrom) {
+      appendRunLog(env.stateDir, { runId, event: 'alias_rebased', from: res.migratedFrom, to: canonWb, dshId: links.sessions[res.target]?.dshSessionId });
     }
   }
   saveLinks(env.stateDir, links);
@@ -762,6 +789,13 @@ function verify(env, args) {
   for (const [wbId, entry] of Object.entries(links.sessions)) {
     const ex = scan.map.get(entry.dshSessionId);
     if (!ex || !ex.file) errors.push(`links 登记的 ${wbId} 对应会话文件不存在`);
+  }
+  // 别名链完整性：每个别名都必须能沿 aliasOf 解析到组内唯一的正式条目（防互指/成环/悬空）
+  for (const [wbId, entry] of Object.entries(links.sessions)) {
+    if (!entry || !entry.aliasOf) continue;
+    if (!resolveFormalKey(links.sessions, wbId)) {
+      errors.push(`links 别名 ${wbId.slice(0, 8)}… 指向无效（aliasOf=${String(entry.aliasOf).slice(0, 8)}…）：成环或找不到正式条目`);
+    }
   }
 
   return { ok: errors.length === 0, errors, warnings, checked, duplicates, emptyProjectDirs: scan.emptyProjectDirs };
@@ -1055,8 +1089,11 @@ function dedupe(env, args) {
     for (const d of g.duplicates) {
       for (const [wbId, entry] of Object.entries(links.sessions)) {
         if (entry.dshSessionId !== d.id) continue;
+        const formalKey = Object.keys(links.sessions).find(
+          (k) => !links.sessions[k].aliasOf && links.sessions[k].dshSessionId === g.canonical.id,
+        );
         links.sessions[wbId] = {
-          aliasOf: Object.keys(links.sessions).find((k) => links.sessions[k].dshSessionId === g.canonical.id) || null,
+          aliasOf: formalKey || null,
           dshSessionId: g.canonical.id,
           cwd: entry.cwd,
           title: entry.title,
