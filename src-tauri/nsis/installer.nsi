@@ -569,6 +569,13 @@ Section WebView2
     !endif
   ${EndIf}
 SectionEnd
+; 安装前结束旧版残留的 Companion 运行时：主程序退出后 agent-studio-runtime.exe 可能仍驻留，
+; 锁住同名文件导致覆盖安装报 "Error opening file for writing"（CheckIfAppIsRunning 只检查主程序）。
+!macro NSIS_HOOK_PREINSTALL
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM agent-studio-runtime.exe'
+  Pop $0
+!macroend
+
 Section Install
   SetOutPath $INSTDIR
   !ifmacrodef NSIS_HOOK_PREINSTALL
