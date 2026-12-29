@@ -216,16 +216,39 @@ export function encodeEventsAppend(events, batchSize = 64) {
 }
 
 // ---------------------------------------------------------------------------
-// workspace.json（unit workspace v2）读写与不变量
+// workspace.json（unit workspace v2/v3）读写与不变量
+//
+// v2：workspace 自带 path 字段。
+// v3（DSH 2026-12 升级后）：workspace 改存 defaultEnvironmentId，目录路径在
+//     tables.environments[envId].resources[{kind:'dir', path}] 里。
+// 两种结构都支持；写回时保持 state 当前的版本形态。
 // ---------------------------------------------------------------------------
 export function loadWorkspaceState(dshHome) {
   return readJson(dshPaths(dshHome).workspaceJson);
 }
 
+/** state 是否为 v3（workspace 通过 environment 关联目录）。 */
+export function isWorkspaceV3(state) {
+  return Number(state?.unit?.version) >= 3 || !!state?.tables?.environments;
+}
+
+/** 解析一个 workspace 对应的目录路径（兼容 v2 path 与 v3 environment）。 */
+export function workspaceDirOf(state, ws) {
+  if (!ws || typeof ws !== 'object') return '';
+  if (typeof ws.path === 'string' && ws.path) return ws.path;
+  const envId = ws.defaultEnvironmentId;
+  const env = envId ? state?.tables?.environments?.[envId] : null;
+  if (env && Array.isArray(env.resources)) {
+    const dir = env.resources.find((r) => r && r.kind === 'dir' && typeof r.path === 'string' && r.path);
+    if (dir) return dir.path;
+  }
+  return '';
+}
+
 /**
  * DSH 启动时会执行的不变量（违反即 `workspace domain is inconsistent` 整栏消失）：
  *  1) global.workspaceIds 无重复且与 tables.workspaces 的键一一对应；
- *  2) 所有 workspace.path 全局唯一；
+ *  2) 所有 workspace 的目录路径（v2 path / v3 defaultEnvironmentId 指向的 dir 资源）全局唯一；
  *  3) 所有 sessionIds 全局唯一（同一工作区内重复同样违规）；
  *  4) 每个 sessionId 都必须有真实会话文件（这里只报告不抛错，因为缺失由 DSH 过滤而非致命）。
  */
@@ -252,9 +275,17 @@ export function validateWorkspaceState(state, dshHome) {
   const seenPath = new Map();
   const seenSession = new Map();
   for (const [id, ws] of Object.entries(workspaces)) {
-    if (typeof ws?.path !== 'string' || !ws.path) errors.push(`workspace ${id} missing path`);
-    else if (seenPath.has(ws.path)) errors.push(`duplicate workspace path: ${ws.path} (${seenPath.get(ws.path)} & ${id})`);
-    else seenPath.set(ws.path, id);
+    const dir = workspaceDirOf(state, ws);
+    if (!dir) {
+      if (ws && ws.defaultEnvironmentId) {
+        const env = state?.tables?.environments?.[ws.defaultEnvironmentId];
+        if (!env) errors.push(`workspace ${id} defaultEnvironmentId ${ws.defaultEnvironmentId} not found in environments`);
+        else errors.push(`workspace ${id} environment ${ws.defaultEnvironmentId} has no dir resource`);
+      } else {
+        errors.push(`workspace ${id} missing path`);
+      }
+    } else if (seenPath.has(dir)) errors.push(`duplicate workspace path: ${dir} (${seenPath.get(dir)} & ${id})`);
+    else seenPath.set(dir, id);
     if (!Array.isArray(ws?.sessionIds)) { errors.push(`workspace ${id} sessionIds is not an array`); continue; }
     for (const sid of ws.sessionIds) {
       if (seenSession.has(sid)) errors.push(`session ${sid} accounted by both ${seenSession.get(sid)} and ${id}`);

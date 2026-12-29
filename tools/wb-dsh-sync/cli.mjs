@@ -12,6 +12,7 @@ import {
   dshPaths, loadWorkspaceState, validateWorkspaceState, readJson, writeJsonAtomic,
   projectKey, sessionDir, sessionLogFile, findSessionFiles,
   readDshLog, encodeDshLog, encodeEventsAppend, attachmentExists, ensureAttachment, sha256,
+  isWorkspaceV3, workspaceDirOf,
 } from './lib/dsh-store.mjs';
 import { readWbSessions, readWbWorkspaceNames, buildJsonlIndex, parseSessionBytes, settledTurnsPrefix } from './lib/wb-source.mjs';
 import { convertTurns, withEndSeed, normalizeTitle, pickRawTitle, buildSessionHeader } from './lib/convert.mjs';
@@ -357,7 +358,10 @@ function buildPlan(env) {
 
   // 工作区聚合（新增哪些、复用哪些）
   const wsByPath = new Map();
-  for (const [id, ws] of Object.entries(state.tables.workspaces)) wsByPath.set(ws.path, id);
+  for (const [id, ws] of Object.entries(state.tables.workspaces)) {
+    const dir = workspaceDirOf(state, ws);
+    if (dir) wsByPath.set(dir, id);
+  }
   const workspacePlan = new Map();
   for (const a of actions) {
     if (a.op === 'skip') continue;
@@ -604,19 +608,34 @@ function applySync(env, plan, args) {
   }
 
   // 工作区登记
+  const wsV3 = isWorkspaceV3(state);
   const wsByPath = new Map();
-  for (const [id, ws] of Object.entries(state.tables.workspaces)) wsByPath.set(ws.path, id);
+  for (const [id, ws] of Object.entries(state.tables.workspaces)) {
+    const dir = workspaceDirOf(state, ws);
+    if (dir) wsByPath.set(dir, id);
+  }
   let wsChanged = false;
   for (const action of succeeded) {
     let wsId = wsByPath.get(action.cwd);
     if (!wsId) {
       wsId = crypto.randomUUID();
       state.global.workspaceIds.push(wsId);
-      state.tables.workspaces[wsId] = {
-        path: action.cwd,
-        title: action.wsTitle || workspaceTitle(path.win32.basename(action.cwd) || action.cwd),
-        sessionIds: [], createdAt: now, updatedAt: now,
-      };
+      const wsTitle = action.wsTitle || workspaceTitle(path.win32.basename(action.cwd) || action.cwd);
+      if (wsV3) {
+        // v3：目录路径放在 environments 表，workspace 只引用 defaultEnvironmentId
+        const envId = crypto.randomUUID();
+        state.tables.environments = state.tables.environments || {};
+        state.tables.environments[envId] = {
+          resources: [{ kind: 'dir', path: action.cwd }], createdAt: now, updatedAt: now,
+        };
+        state.tables.workspaces[wsId] = {
+          title: wsTitle, defaultEnvironmentId: envId, sessionIds: [], createdAt: now, updatedAt: now,
+        };
+      } else {
+        state.tables.workspaces[wsId] = {
+          path: action.cwd, title: wsTitle, sessionIds: [], createdAt: now, updatedAt: now,
+        };
+      }
       wsByPath.set(action.cwd, wsId);
       wsChanged = true;
     }
@@ -904,7 +923,13 @@ function purge(env) {
     if (ws.sessionIds.length === 0 && workspaceIds.has(wsId)) {
       delete state.tables.workspaces[wsId];
       state.global.workspaceIds = state.global.workspaceIds.filter((id) => id !== wsId);
-      manifest.workspacesRemoved.push({ wsId, path: ws.path, title: ws.title });
+      manifest.workspacesRemoved.push({ wsId, path: workspaceDirOf(state, ws), title: ws.title });
+      // v3：一并删除不再被任何 workspace 引用的 environment
+      const envId = ws.defaultEnvironmentId;
+      if (envId && state.tables.environments?.[envId]
+        && !Object.values(state.tables.workspaces).some((w) => w.defaultEnvironmentId === envId)) {
+        delete state.tables.environments[envId];
+      }
     }
   }
   state.global.archivedSessionIds = (state.global.archivedSessionIds || []).filter((sid) => !sessionIds.has(sid));
@@ -1152,7 +1177,10 @@ function establishLinks(env, args) {
   let state = null;
   try { state = loadWorkspaceState(env.dshHome); } catch { state = null; }
   const wsIdByPath = new Map();
-  if (state) for (const [id, ws] of Object.entries(state.tables.workspaces)) wsIdByPath.set(ws.path, id);
+  if (state) for (const [id, ws] of Object.entries(state.tables.workspaces)) {
+    const dir = workspaceDirOf(state, ws);
+    if (dir) wsIdByPath.set(dir, id);
+  }
 
   const established = [];
   const repaired = [];
@@ -1565,7 +1593,7 @@ function inspect(env) {
     wb: { home: env.wbHome, liveSessions: rows.length, jsonlFiles: [...idx.values()].filter((v) => v.size > 0).length },
     dsh: {
       home: env.dshHome,
-      workspaces: Object.values(state.tables.workspaces).map((w) => ({ path: w.path, title: w.title, sessions: w.sessionIds.length })),
+      workspaces: Object.values(state.tables.workspaces).map((w) => ({ path: workspaceDirOf(state, w), title: w.title, sessions: w.sessionIds.length })),
       registeredSessions: registered.size,
       diskSessions: scan.map.size,
       orphans,

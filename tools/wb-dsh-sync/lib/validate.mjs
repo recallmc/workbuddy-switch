@@ -23,7 +23,15 @@ export function findDshExe() {
 }
 
 export function dshModulesDir(exe) {
-  return path.join(path.dirname(exe), 'resources', 'app.asar', 'dsh', 'node_modules');
+  const res = path.join(path.dirname(exe), 'resources');
+  // 新版 DSH（2026-12 起）把 app.asar 解包为 resources/app/，旧版为 resources/app.asar/dsh/。
+  const candidates = [
+    path.join(res, 'app', 'dsh', 'node_modules'),
+    path.join(res, 'app.asar', 'dsh', 'node_modules'),
+    path.join(res, 'app.asar.unpacked', 'dsh', 'node_modules'),
+  ];
+  const hit = candidates.find((p) => fs.existsSync(path.join(p, '@deepseek-ai', 'dsh-session-store', 'lib', 'index.js')));
+  return hit || candidates[1];
 }
 
 function runWorker(exe, jobs) {

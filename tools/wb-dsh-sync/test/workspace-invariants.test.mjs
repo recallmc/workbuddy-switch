@@ -2,6 +2,38 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { validateWorkspaceState } from '../lib/dsh-store.mjs';
 
+const baseV3 = () => ({
+  unit: { name: 'workspace', version: 3 },
+  global: { initialized: true, workspaceIds: ['w1', 'w2'], archivedSessionIds: [], pinnedSessionIds: [] },
+  tables: {
+    workspaces: {
+      w1: { title: 'a', defaultEnvironmentId: 'e1', sessionIds: ['s1', 's2'], createdAt: 'x', updatedAt: 'x' },
+      w2: { title: 'b', defaultEnvironmentId: 'e2', sessionIds: ['s3'], createdAt: 'x', updatedAt: 'x' },
+    },
+    environments: {
+      e1: { resources: [{ kind: 'dir', path: 'D:\\a' }], createdAt: 'x', updatedAt: 'x' },
+      e2: { resources: [{ kind: 'dir', path: 'D:\\b' }], createdAt: 'x', updatedAt: 'x' },
+    },
+  },
+});
+
+test('v3 workspace: environment dir path is accepted and validated', () => {
+  const s = baseV3();
+  assert.deepEqual(validateWorkspaceState(s, 'Z:\\nonexistent-dsh-home').errors, []);
+  // 重复目录
+  const dup = baseV3();
+  dup.tables.environments.e2.resources[0].path = 'D:\\a';
+  assert.ok(validateWorkspaceState(dup, 'Z:\\x').errors.some((e) => e.includes('duplicate workspace path')));
+  // environment 缺失
+  const miss = baseV3();
+  delete miss.tables.environments.e2;
+  assert.ok(validateWorkspaceState(miss, 'Z:\\x').errors.some((e) => e.includes('defaultEnvironmentId')));
+  // environment 没有 dir 资源
+  const nodir = baseV3();
+  nodir.tables.environments.e2.resources = [];
+  assert.ok(validateWorkspaceState(nodir, 'Z:\\x').errors.some((e) => e.includes('no dir resource')));
+});
+
 const base = () => ({
   unit: { name: 'workspace', version: 2 },
   global: { initialized: true, workspaceIds: ['w1', 'w2'], archivedSessionIds: [], pinnedSessionIds: [] },
